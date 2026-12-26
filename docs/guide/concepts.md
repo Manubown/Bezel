@@ -20,7 +20,7 @@ Each factory is the init: its handlers run only after it returned, so async setu
 | Term | In the API | Notes |
 |---|---|---|
 | Session | (platform only) | the connected Devices; outlives Matches. If the Host leaves, the Session ends (ADR-0002) |
-| Device | `Device`, `DeviceId` | one phone; its id is persisted per browser and survives reloads (`apps/pwa/src/device.ts:41-57`) |
+| Device | `Device`, `DeviceId` | one phone; its id is persisted per browser and survives reloads (`apps/pwa/src/identity.ts:41-57`) |
 | Host | `host(ctx)` runs here | runs the host game and routes everything; there is no host migration |
 | Peer | every other Device | talks only to the Host (a star, not a mesh) |
 | Tile | `Device.role === 'tile'`, `Tile`, `match.tiles` | a phone lying in the Layout; has a rectangle in world mm |
@@ -36,16 +36,16 @@ Where the Players come from is the Game's choice, `Manifest.seats`:
 
 - `'ends'` (default): the lobby seats at most **two** Players, slot 0 at the first Tile and slot 1 at the last Tile in Tile order (`SLOTS = 2`, `apps/pwa/src/lobby.ts:10-11`). Pong, Air Hockey, Tap Race, Snake, Breakout.
 - `'tiles'`: one Player per phone on the table, in Tile order, seated at it; the Bot chip adds a bot after them when the manifest has `bots`. Tap Race, Breakout.
-- `'controllers'`: one Player per phone the Host marks as a Controller (the "Players' phones" chips), the person holding it, seated at that Controller (`Player.deviceId`); no bots (`apps/pwa/src/lobby.ts:478-487`). Quiz. The Game's host hands each Controller to the Player seated at it (`setHolder`).
+- `'controllers'`: one Player per phone the Host marks as a Controller (the "Players' phones" chips), the person holding it, seated at that Controller (`Player.deviceId`); no bots (`apps/pwa/src/lobby.ts:537-546`). Quiz. The Game's host hands each Controller to the Player seated at it (`setHolder`).
 
 For `'ends'`:
 
-- `match.players` lists the slots' Players, Player 1 first. A human is `{ playerId, name, deviceId }`, seated at that Tile; a bot is `{ playerId: 'bot:<slot>', name: 'Bot', bot: true }` with no `deviceId` (`apps/pwa/src/lobby.ts:456-466`, `584-587`).
+- `match.players` lists the slots' Players, Player 1 first. A human is `{ playerId, name, deviceId }`, seated at that Tile; a bot is `{ playerId: 'bot:<slot>', name: 'Bot', bot: true }` with no `deviceId` (`apps/pwa/src/lobby.ts:515-525`, `642-645`).
 - Middle Tiles of a row of three or more seat nobody. Controllers are never seated. With one Tile, slot 1 can only be a bot.
 - Read who sits where from `Player.deviceId`, never from a Player's index, and map an `Input.deviceId` to its Player the same way (template: `games/_template/src/index.ts:51-52`).
 - A Manifest's `players` range counts bots, and the lobby never produces more than two Players, whatever the range says.
 - Bots exist only if the manifest says `bots: true`; the host game then plays every `Player.bot` itself (Pong: `games/pong/src/index.ts:112-120` assigns sides, its `tick` moves bot paddles).
-- A Player id is issued once per Device id and kept across reloads and Matches (`apps/pwa/src/device.ts:59-71`).
+- A Player id is issued once per Device id and kept across reloads and Matches (`apps/pwa/src/identity.ts:59-71`).
 - Holders: every Controller starts with nobody holding it. The host game calls `ctx.setHolder(controller, playerId | null)`; input and messages from that Controller then carry the Holder as `playerId`, stamped when they reach the Host. See [Holders](#holders).
 
 ## Players' colours and the own Tile
@@ -133,9 +133,10 @@ The host game runs the Match once, on the Host, and **publishes** state; views d
 - `ctx.publish(state, to?)` sends `state` to every view, or to Device `to` alone. One call is one frame on the wire: never coalesced, never rate-limited, so the Game owns the wire rate. Host upload ≈ (number of Peers) × state size × publish rate (ADR-0002); Pong's ~200 B at 60 Hz to 3 Peers is about 36 KB/s (`docs/sdk-design.md` §5).
 - State is plain JSON. `publish`, `send` and `end` throw a `TypeError` at the call site for anything else: `undefined`, `NaN`/`Infinity`, functions, `Map`/`Date`/class instances, cycles (`packages/sdk/src/json.ts`).
 - Each state is stamped with a host time: the step's `now` inside `tick`, else `ctx.now()`. A view reads it as `onState(state, t)`, `ctx.latest()`, or `Frame.state` / `Frame.t` in `draw`.
-- A view holds **one** latest state: a state published to it alone replaces the last broadcast one and the other way round (`packages/sdk/src/game-side.ts:299-301`).
+- A view holds **one** latest state: a state published to it alone replaces the last broadcast one and the other way round (`packages/sdk/src/game-side.ts:304-306`).
 - Before the first `publish` a view has no state (`Frame.state` is `undefined`) and most views draw nothing. Publish a first state in the host factory (`games/_template/src/index.ts:56-57`).
-- Extrapolation and prediction are the Game's. `Frame.now - Frame.t` is how old the state is. States arrive over a reliable, ordered channel, so one lost packet delays every state behind it: a view that draws the last state as it is shows a frozen picture for that long, then a jump. Pong moves the ball on along its path by up to a second of that age, bouncing it off the table's edges and off a paddle that covers it where it reaches the paddle's face (`games/pong/src/index.ts:35`, `409-413`), so a stall does not hide the ball on a Tile it crosses. A view's `onInput` echoes this Device's own input as it leaves, for local prediction.
+- Two delivery classes, chosen by the manifest's `states`. By default every state reaches every view once, in publish order, over a reliable channel. A Game that says `states: 'latest'` promises that each state is the whole picture for its recipient (counters such as a score, never one-shot flags); its states may then travel a lane that does not retransmit, so a view may skip states, but it never sees an older one after a newer one, and the last state published always arrives (the Host sends it again, ordered, every `KEY_MS`: `packages/sdk/src/match.ts:102-106`). Pong and Air Hockey say it; the lossy lane itself is off unless the address says `?lane` (the QR carries it to every phone); while it is off, every state arrives in order.
+- Extrapolation and prediction are the Game's. `Frame.now - Frame.t` is how old the state is. On the ordered channel one lost packet delays every state behind it: a view that draws the last state as it is shows a frozen picture for that long, then a jump. Pong moves the ball on along its path by up to a second of that age, bouncing it off the table's edges and off a paddle that covers it where it reaches the paddle's face (`games/pong/src/index.ts:35`, `414-418`), so a stall does not hide the ball on a Tile it crosses. A view's `onInput` echoes this Device's own input as it leaves, for local prediction.
 - Randomness: seed it from `ctx.match.seed` (the same on every Device) so tests are deterministic. Pong's mulberry32 is at `games/pong/src/index.ts:94-104`.
 
 ### Ticking or event-driven
@@ -145,7 +146,7 @@ The host game runs the Match once, on the Host, and **publishes** state; views d
 | ticking: has `tick`, manifest `tickHz` > 0 (default 60, `apps/pwa/src/lobby.ts:8-9`) | `tick(dt, now)` every `1 / tickHz` s; input, messages and due timers arrive just before the step's `tick` | continuous motion (Pong) |
 | event-driven: no `tick`, or `tickHz: 0` | each input, message and timer as it arrives; no steps at all | turns, taps, timers (template, Pass) |
 
-The fixed step runs on the Host tab's animation frames, at most 5 catch-up steps per frame; the rest of a longer stall is dropped (`MAX_CATCH_UP_STEPS`, `packages/sdk/src/match.ts:90`, `371-386`). A Host tab that is hidden gets no animation frames, so its steps stop.
+The fixed step runs on the Host tab's animation frames, at most 5 catch-up steps per frame; the rest of a longer stall is dropped (`MAX_CATCH_UP_STEPS`, `packages/sdk/src/match.ts:92`, `408-423`). A Host tab that is hidden gets no animation frames, so its steps stop.
 
 ### Input
 
@@ -163,7 +164,7 @@ The fixed step runs on the Host tab's animation frames, at most 5 catch-up steps
 
 ## Timers
 
-`ctx.timer(tag, delayMs)` calls `onTimer(tag, now)` after `delayMs`, where `now` is the shared time it was due (`packages/sdk/src/match.ts:336-351`).
+`ctx.timer(tag, delayMs)` calls `onTimer(tag, now)` after `delayMs`, where `now` is the shared time it was due (`packages/sdk/src/match.ts:373-388`).
 
 - The same tag replaces the earlier timer; `null` cancels it.
 - Paused time does not count: a pause freezes the delay left, the resume runs it on. A timer set while paused starts counting at the resume.
@@ -175,9 +176,11 @@ Use `ctx.timer` on the host, never `setTimeout`: it is pause-aware and runs on t
 
 ## Pause and resume
 
-The platform pauses a Match when the Host loses one of the Match's Devices, naming it (`{ kind: 'device-lost', deviceId }`), and resumes once every lost Device is back **and** has synced its clock (`apps/pwa/src/pause.ts:13-36`). The Host notices a lost phone after 5 s of silence on its connection (`LOST_MS`, `packages/core/src/session.ts`; the 1 Hz clock pings are the heartbeat, and a phone silent for 2.5 s already shows a weak link in the roster), no longer only when the transport reports it gone 10–13 s later (observed 10.2–12.8 s before, `.scratch/m2-pong-sdk/issues/06-pause-resume.md:158`). Every phone shows "Waiting for <Player>" (or "phone N", "the controller").
+The platform pauses a Match when the Host loses one of the Match's Devices or that Device's page falls asleep, naming it (`{ kind: 'device-lost', deviceId }`), and resumes once every such Device is present, awake **and** has synced its clock (`packages/sdk/src/match-run.ts:320-355`). The Host notices a lost phone after 5 s of silence on its connection (`LOST_MS`, `packages/core/src/recovery.ts:7-14`; the 1 Hz clock pings are the heartbeat, and a phone silent for 2.5 s already shows a weak link in the roster), no longer only when the transport reports it gone 10–13 s later (observed 10.2–12.8 s before, `.scratch/m2-pong-sdk/issues/06-pause-resume.md:158`). Every phone shows "Waiting for <Player>" (or "phone N", "the controller").
 
-While paused (`packages/sdk/src/match.ts:463-503`):
+A phone whose screen locks or whose page goes to the background is **Asleep**, not lost: it says so while it can, the roster shows it `asleep`, and the Host does not judge it by its silence. An Asleep Device pauses the Match like a lost one; the pause card reads "Phone 2 is asleep · the game goes on when it is awake again" instead of "… lost its connection · the game goes on when it is back" (`apps/pwa/src/pause.ts:13-24`). The first phone asleep pauses the Match on every phone. A phone asleep for 2 minutes (`ASLEEP_LOST_MS`) is lost. Why asleep is not lost: [ADR-0007](../adr/0007-asleep-is-not-lost.md).
+
+While paused (`packages/sdk/src/match.ts:510-551`):
 
 | | Host game | Views |
 |---|---|---|
@@ -186,21 +189,21 @@ While paused (`packages/sdk/src/match.ts:463-503`):
 | on resume | `onResume(now, pausedMs)` first; steps restart at `now` | the kept states arrive (`latest()` is current), then `onResume(now, pausedMs)` |
 
 - `pausedMs` is how long the Match stood still on the shared clock, from the first pause (a reason that changes mid-pause does not restart it), the same on the host and every view. Shift a deadline you keep yourself by it (`turnEndsAt += pausedMs`), or use `ctx.timer`, which is pause-aware already.
-- A game that publishes only on change re-publishes in `onResume` (Pong's host: `games/pong/src/index.ts:324-327`).
-- A state stamped before the resume describes the paused moment: extrapolate from `max(t, now)`, not from `t` (Pong's view: `games/pong/src/index.ts:387-388`, `400-409`).
-- A finger held across a pause is cancelled at the host; its later moves are dropped until it lifts and touches again (`packages/sdk/src/match.ts:309-320`).
+- A game that publishes only on change re-publishes in `onResume` (Pong's host: `games/pong/src/index.ts:329-332`).
+- A state stamped before the resume describes the paused moment: extrapolate from `max(t, now)`, not from `t` (Pong's view: `games/pong/src/index.ts:392-393`, `405-414`).
+- A finger held across a pause is cancelled at the host; its later moves are dropped until it lifts and touches again (`packages/sdk/src/match.ts:346-357`).
 - A phone that reloads mid-Match, paused or not, asks the Host for the current picture as its view opens (its runtime's `hello`): the Holders, the kept states for it, and the pause while paused, so it draws the current state at once and a change-only state is not blank until the next change. During a pause it gets `onPause`, then `onResume` with the same `pausedMs` as everyone; if the resume reached it before that answer, `onResume` alone. A state may arrive twice (from the answer and from the resume); apply it as you would once.
 
 ## Ending
 
 - `ctx.end({ scores?, ranking? })` closes the Match on every Device. Views get `onEnd({ reason: 'ended', result })`, then `dispose`; every phone shows the result card and returns to the lobby.
 - The card names the winner from `ranking`, else from the highest score; equal top scores without a ranking are a draw (`apps/pwa/src/result.ts:14-33`).
-- Publish the final state **before** `end`: a `publish`, `setHolder`, `timer` or second `end` in the same turn after `end` is refused with a log line (`publish rejected: the Match has ended`), and after the close it is dropped.
+- Publish the final state **before** `end`: a `publish`, `setHolder`, `timer` or second `end` in the same turn after `end` is refused with a log line (`publish rejected: the Match has ended`), and after the close it is dropped. Views close right after `end`, so never count on a state published in the same turn being drawn: a Game that wants a closing frame publishes it and calls `end` from a timer (Tap Race shows its winner for three seconds).
 - The Host's "End game" closes the Match with `reason: 'aborted'` ("Game ended on the first phone").
 
 ## Faults and the close ladder
 
-Nothing a Game throws crosses into the platform; it becomes a `fault` event on that Device and goes to the Host's game log (shown in Maker mode, `?maker`) and console. Repeated or fatal faults close a side (`packages/sdk/src/game.ts:10-14`, constants at `packages/sdk/src/match.ts:90-97`, `packages/sdk/src/game-side.ts:18`):
+Nothing a Game throws crosses into the platform; it becomes a `fault` event on that Device and goes to the Host's game log (shown in Maker mode, `?maker`) and console. Repeated or fatal faults close a side (`packages/sdk/src/game.ts:10-14`, constants at `packages/sdk/src/match.ts:95-101`, `packages/sdk/src/game-side.ts:18`):
 
 | What happens | Result |
 |---|---|

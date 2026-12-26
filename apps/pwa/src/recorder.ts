@@ -1,4 +1,5 @@
-import { CLOCK_CHANNEL, type DeviceId, type PeerId, type RosterEntry, type Session, type Transport } from '@mgc/core';
+import type { PageLife, Session, Transport } from '@mgc/core';
+import type { DeviceProfile } from './profile';
 
 /**
  * The session recorder: one JSON line per event, kept across reloads in
@@ -11,14 +12,21 @@ export interface Recorder {
   /** One event. `data` must be JSON. */
   log(kind: string, data?: Record<string, unknown>): void;
   /**
-   * Counts every frame and byte that crosses `inner` per channel and Device, logs peer joins and leaves, and (on a Peer)
-   * every clock sample. With `connections`, every peer connection gets an `ice` line (connection/ICE states, which
-   * side offered, the selected candidate pair with types, mDNS, rtt and STUN counters, the data channel's state and
-   * message counts): on join, on each state change, at the leave, and whenever `links` sees a link turn `weak` or `lost`.
+   * Counts every frame and byte that crosses `inner` per channel in each direction, for the `tick` line's `tx` and `rx`;
+   * the `tick` line's `peers` is `inner`'s connections. A `'latest'` send counts in `tx` under `<channel>~latest`, apart
+   * from the ordered ones; `rx` cannot tell them apart (a receiver never knows which lane carried a message). Every
+   * other member of the port, and the send's delivery, passes through unchanged.
    */
-  transport(inner: Transport, connections?: () => Record<PeerId, RTCPeerConnection>): Transport;
-  /** A `link` line `{ deviceId, link }` each time a Device's `link` in `session`'s roster changes, its first entry included; returns the stop. */
-  links(session: Pick<Session, 'roster' | 'onChange'>): () => void;
+  counting(inner: Transport): Transport;
+  /**
+   * One line per event of `session`, under the event's kind with its fields: `peer-join`/`peer-leave` (`peer`, `peers`,
+   * `afterMs`), `link` (`deviceId`, `link`), `clock` (`q`, `rtt`, `offset`), `renew` (`cause`, `failures`), `relay`
+   * (`relayOnly`, `failures`), `withhold` (`failures`), `ended` (`why`). A `path` event is an `ice` line: `peer`, `event`
+   * (when it was taken: `join`, `change`, `settled`, `weak`, `lost`, `leave`), `host`, what carries the connection
+   * (`path`, `local`, `remote`, `rtt`) and the transport's whole snapshot of it (connection/ICE states, which side
+   * offered, the selected candidate pair and the others, the data channel). Returns the stop.
+   */
+  follow(session: Pick<Session, 'onEvent'>): () => void;
   /**
    * One state frame of Match `matchId` reached this Device: `at` is the shared time the Host published it.
    * Summed into the next `tick` line as `state`.
@@ -28,7 +36,9 @@ export interface Recorder {
    * Starts the per-second `tick` line (frame rate, page hidden, wake lock held, the wrapped transport's connections as
    * `peers`, wire totals, and in a second with state frames their `state`: `n` arrivals, `gap` the longest time between
    * two consecutive arrivals of one Match ending in this second, `ageMin`/`ageAvg`/`ageMax` how old they were on arrival,
-   * all in ms of shared time) and the page listeners (visibility, viewport, errors); returns the stop.
+   * all in ms of shared time), the `visibility` line on each change of `page`, the `viewport` line from `profile` (its
+   * visible `width` and `height`, `inner`, `dpr`) at the start and on each change of them, and the page's errors; returns
+   * the stop.
    */
   observe(): () => void;
   /** The whole log as NDJSON text, summary line first. */
@@ -54,13 +64,20 @@ export interface RecorderOptions {
   maxLines?: number;
   /** Wall clock; default `Date.now`. */
   wall?(): number;
-  /** The window to observe; default the global one. Tests pass none and skip `observe`. */
+  /** The window whose frames and errors `observe` watches; default the global one. */
   win?: Window;
   /** Whether the page holds a screen wake lock now, for the `tick` line; default never. */
   awake?(): boolean;
+  /** The page's life (`page.ts`), for the `visibility` line and the `tick` line's `hidden`; default awake for good. */
+  page?: PageLife;
+  /** The Device profile (`profile.ts`), for the `viewport` line; default none, and no `viewport` line. */
+  profile?: { readonly now: Viewport; onChange(fn: (next: Viewport, prev: Viewport) => void): () => void };
   /** How often pending lines are written and the `tick` line goes out, ms; default 1000. */
   flushMs?: number;
 }
+
+/** What the `viewport` line reads of the Device profile. */
+type Viewport = Pick<DeviceProfile, 'viewport' | 'inner' | 'dpr'>;
 
 /** Append-only line storage; `trim` keeps the newest `max`. */
 export interface LineStore {
@@ -71,26 +88,6 @@ export interface LineStore {
 }
 
 const DEFAULT_MAX_LINES = 20_000;
-/** A connection still there this long after its join gets a `settled` snapshot: a dying one is given up within 4–5 s, so only living ones have it. */
-const SETTLED_MS = 6000;
-
-/**
- * What kind of network a candidate's address is on, without logging the address: `hotspot` (an iPhone Personal
- * Hotspot's 172.20.10.0/28), `private`, `cgnat` (carrier NAT, 100.64.0.0/10), `link-local`, `mdns` (a `.local`
- * name), `v6`, `public`, or `hidden` when the browser gives none. It tells a phone's hotspot-side address from its
- * cellular one in an `ice` line.
- */
-export function networkOf(address: string): string {
-  if (address === '') return 'hidden';
-  if (address.endsWith('.local')) return 'mdns';
-  if (address.includes(':')) return /^fe[89ab]/i.test(address) ? 'link-local' : 'v6';
-  const [a = NaN, b = NaN, c = NaN, d = NaN] = address.split('.').map(Number);
-  if (a === 172 && b === 20 && c === 10 && d < 16) return 'hotspot';
-  if (a === 10 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 192 && b === 0 && c === 0)) return 'private';
-  if (a === 100 && b >= 64 && b < 128) return 'cgnat';
-  if (a === 169 && b === 254) return 'link-local';
-  return 'public';
-}
 
 export function createRecorder(o: RecorderOptions): Recorder {
   const wall = o.wall ?? Date.now;
@@ -125,13 +122,11 @@ export function createRecorder(o: RecorderOptions): Recorder {
   type Totals = Record<string, { n: number; b: number }>;
   let tx: Totals = {};
   let rx: Totals = {};
-  let wired = false;
   const count = (totals: Totals, channel: string, data: unknown): void => {
     const bytes = JSON.stringify(data)?.length ?? 0;
     const t = (totals[channel] ??= { n: 0, b: 0 });
     t.n++;
     t.b += bytes;
-    wired = true;
   };
   /**
    * State frames since the last tick: how many, the longest gap before one, and their ages on arrival (`o.now()` minus
@@ -142,108 +137,24 @@ export function createRecorder(o: RecorderOptions): Recorder {
   let lastMatch: string | undefined;
   let lastArrival = 0;
   const tenth = (ms: number): number => Math.round(ms * 10) / 10;
-  /** The transport `transport` wraps: how many connections it holds goes on each `tick` line. */
+  /** The transport `counting` wraps: how many connections it holds goes on each `tick` line. */
   let wrapped: Transport | undefined;
-  /** The connections `transport` was given to watch, by peer; kept past the leave so the leave's `ice` line can read them. */
-  const watched = new Map<PeerId, RTCPeerConnection>();
-  /**
-   * From `getStats`: the selected candidate pair (what kind of path carries this connection), every other pair ICE
-   * holds (a relay pair still answering STUN while the selected one stalls is the fail-over ICE could make), and
-   * the data channel on it.
-   */
-  const snapshot = async (pc: RTCPeerConnection): Promise<Record<string, unknown>> => {
-    const stats = await pc.getStats();
-    const byId = new Map<string, Record<string, unknown>>();
-    stats.forEach((s: Record<string, unknown>) => byId.set(String(s['id']), s));
-    let selectedId: string | undefined;
-    let dc: Record<string, unknown> | undefined;
-    const pairs: Record<string, unknown>[] = [];
-    for (const s of byId.values()) {
-      if (s['type'] === 'transport' && typeof s['selectedCandidatePairId'] === 'string') selectedId = s['selectedCandidatePairId'];
-      if (s['type'] === 'data-channel') dc = { state: s['state'], msgSent: s['messagesSent'], msgRecv: s['messagesReceived'], bytesSent: s['bytesSent'], bytesRecv: s['bytesReceived'] };
-      if (s['type'] === 'candidate-pair') pairs.push(s);
-    }
-    const side = (id: unknown): Record<string, unknown> | undefined => {
-      const c = typeof id === 'string' ? byId.get(id) : undefined;
-      if (!c) return undefined;
-      const address = typeof c['address'] === 'string' ? c['address'] : '';
-      return { type: c['candidateType'], proto: c['protocol'], net: networkOf(address), mdns: address.endsWith('.local'), v6: address.includes(':'), relayProto: c['relayProtocol'] };
-    };
-    // STUN checks still answered on a pair say that path is alive even when no data crosses it.
-    const describe = (p: Record<string, unknown>): Record<string, unknown> => ({
-      state: p['state'],
-      nominated: p['nominated'],
-      rtt: p['currentRoundTripTime'],
-      sent: p['bytesSent'],
-      recv: p['bytesReceived'],
-      reqSent: p['requestsSent'],
-      respRecv: p['responsesReceived'],
-      reqRecv: p['requestsReceived'],
-      local: side(p['localCandidateId']),
-      remote: side(p['remoteCandidateId']),
-    });
-    const pair = (selectedId !== undefined ? byId.get(selectedId) : undefined) ?? pairs.find((p) => p['nominated'] === true && p['state'] === 'succeeded');
-    const others = pairs.filter((p) => p !== pair && p['state'] !== 'frozen' && p['state'] !== 'waiting').map(describe);
-    return { ...(pair && { pair: describe(pair) }), ...(others.length > 0 && { others }), ...(dc && { dc }) };
-  };
-  const ice = (id: PeerId, event: string, pc: RTCPeerConnection): void => {
-    const states = { connection: pc.connectionState, ice: pc.iceConnectionState, gathering: pc.iceGatheringState, signaling: pc.signalingState, sdp: pc.localDescription?.type };
-    snapshot(pc).then(
-      (snap) => line('ice', { peer: id, event, ...states, ...snap }),
-      () => line('ice', { peer: id, event, ...states }),
-    );
-  };
 
   const recorder: Recorder = {
     log: line,
 
-    transport(inner, connections) {
+    counting(inner) {
       wrapped = inner;
-      const peers = new Map<PeerId, number>();
-      const watch = (id: PeerId): void => {
-        const pc = connections?.()[id];
-        if (!pc || watched.get(id) === pc) return;
-        watched.set(id, pc);
-        ice(id, 'join', pc);
-        pc.addEventListener('connectionstatechange', () => ice(id, 'connection', pc));
-        pc.addEventListener('iceconnectionstatechange', () => ice(id, 'ice', pc));
-        // What a connection that lives looks like: its pairs once every candidate has had time to arrive and be checked.
-        setTimeout(() => {
-          if (watched.get(id) === pc) ice(id, 'settled', pc);
-        }, SETTLED_MS);
-      };
-      inner.onPeerJoin((id) => {
-        peers.set(id, wall());
-        line('peer-join', { peer: id, peers: inner.peers().length });
-        watch(id);
-      });
-      inner.onPeerLeave((id) => {
-        const since = peers.get(id);
-        peers.delete(id);
-        line('peer-leave', { peer: id, peers: inner.peers().length, ...(since !== undefined && { afterMs: wall() - since }) });
-        const pc = watched.get(id);
-        watched.delete(id);
-        if (pc) ice(id, 'leave', pc);
-      });
-      // A Peer's clock samples, as `ClockSync` computes them: t0 sent, t1/t2 at the Host, t3 now.
-      if (o.role === 'peer') {
-        inner.onMessage(CLOCK_CHANNEL, (data) => {
-          if (!data || typeof data !== 'object' || !('t0' in data) || !('t1' in data) || !('t2' in data)) return;
-          const { t0, t1, t2 } = data;
-          if (typeof t0 !== 'number' || typeof t1 !== 'number' || typeof t2 !== 'number') return;
-          const t3 = performance.now();
-          const rtt = t3 - t0 - (t2 - t1);
-          const offset = (t1 - t0 + (t2 - t3)) / 2;
-          line('clock', { q: 'q' in data ? data.q : undefined, rtt: Math.round(rtt * 100) / 100, offset: Math.round(offset * 100) / 100 });
-        });
-      }
       return {
         get selfId() {
           return inner.selfId;
         },
-        send(channel, data, to) {
-          count(tx, channel, data);
-          inner.send(channel, data, to);
+        get can() {
+          return inner.can;
+        },
+        send(channel, data, to, delivery) {
+          count(tx, delivery === 'latest' ? `${channel}~latest` : channel, data);
+          inner.send(channel, data, to, delivery);
         },
         onMessage(channel, handler) {
           return inner.onMessage(channel, (data, from) => {
@@ -254,25 +165,32 @@ export function createRecorder(o: RecorderOptions): Recorder {
         onPeerJoin: (h) => inner.onPeerJoin(h),
         onPeerLeave: (h) => inner.onPeerLeave(h),
         peers: () => inner.peers(),
-        reset: () => inner.reset(),
+        use: (plan) => inner.use(plan),
+        renew: () => inner.renew(),
+        facts: (id) => inner.facts(id),
+        onLinkChange: (h) => inner.onLinkChange(h),
         close: () => inner.close(),
       };
     },
 
-    links(session) {
-      const seen = new Map<DeviceId, RosterEntry['link']>();
-      const follow = (): void => {
-        for (const { info, link } of session.roster()) {
-          if (seen.get(info.deviceId) === link) continue;
-          const first = !seen.has(info.deviceId);
-          seen.set(info.deviceId, link);
-          line('link', { deviceId: info.deviceId, link });
-          // A link going quiet: what every connection's path and data channel look like at that moment.
-          if (!first && link !== 'ok') for (const [id, pc] of watched) ice(id, link, pc);
+    follow(session) {
+      return session.onEvent((e) => {
+        switch (e.kind) {
+          case 'path': {
+            // Under the kind it always had: the log's readers look for `ice` lines.
+            const { path, local, remote, rtt, detail } = e.facts;
+            line('ice', { peer: e.peer, event: e.at, host: e.host, path, local, remote, rtt, ...detail });
+            return;
+          }
+          case 'clock':
+            line('clock', { q: e.q, rtt: Math.round(e.rtt * 100) / 100, offset: Math.round(e.offset * 100) / 100 });
+            return;
+          default: {
+            const { kind, ...data } = e;
+            line(kind, data);
+          }
         }
-      };
-      follow();
-      return session.onChange(follow);
+      });
     },
 
     state(matchId, at) {
@@ -292,7 +210,7 @@ export function createRecorder(o: RecorderOptions): Recorder {
 
     observe() {
       const win = o.win ?? window;
-      const doc = win.document;
+      const { page, profile } = o;
       let frames = 0;
       let raf = 0;
       const paint = (): void => {
@@ -310,7 +228,7 @@ export function createRecorder(o: RecorderOptions): Recorder {
         // `state`: only in a second in which state frames arrived.
         line('tick', {
           fps,
-          hidden: doc.hidden,
+          hidden: page?.asleep ?? false,
           wake: o.awake?.() ?? false,
           ...(wrapped && { peers: wrapped.peers().length }),
           ...(Object.keys(tx).length > 0 && { tx }),
@@ -320,16 +238,10 @@ export function createRecorder(o: RecorderOptions): Recorder {
         tx = {};
         rx = {};
         states = undefined;
-        wired = false;
       }, flushMs);
-      const onVisibility = (): void => line('visibility', { hidden: doc.hidden });
-      const onViewport = (): void => {
-        const vv = win.visualViewport;
-        line('viewport', { width: vv?.width ?? win.innerWidth, height: vv?.height ?? win.innerHeight, inner: { width: win.innerWidth, height: win.innerHeight }, dpr: win.devicePixelRatio });
-      };
+      const onViewport = ({ viewport: { width, height }, inner, dpr }: Viewport): void => line('viewport', { width, height, inner, dpr });
       const onError = (e: ErrorEvent): void => line('error', { message: e.message, source: e.filename, line: e.lineno, stack: e.error instanceof Error ? e.error.stack : undefined });
       const onRejection = (e: PromiseRejectionEvent): void => line('error', { message: String(e.reason instanceof Error ? e.reason.message : e.reason), stack: e.reason instanceof Error ? e.reason.stack : undefined });
-      const onHide = (): void => void flush();
       // Trystero reports what it drops or kicks only here ("no peer with id … found", "peer error: …").
       const con = console;
       const { warn, error } = con;
@@ -340,22 +252,26 @@ export function createRecorder(o: RecorderOptions): Recorder {
       };
       con.warn = relay('warn', warn);
       con.error = relay('error', error);
-      doc.addEventListener('visibilitychange', onVisibility);
-      win.visualViewport?.addEventListener('resize', onViewport);
-      win.addEventListener('resize', onViewport);
+      // A page falling asleep may never wake (closed, or dropped from the back/forward cache): what is pending is stored
+      // now, once everyone who hears of the sleep has written its lines (the Session's own come after this one).
+      const offPage = page?.onChange((asleep) => {
+        line('visibility', { hidden: asleep });
+        if (asleep) queueMicrotask(() => void flush());
+      });
+      const offProfile = profile?.onChange((next, prev) => {
+        const { viewport, inner } = prev;
+        if (next.viewport.width !== viewport.width || next.viewport.height !== viewport.height || next.inner.width !== inner.width || next.inner.height !== inner.height || next.dpr !== prev.dpr) onViewport(next);
+      });
       win.addEventListener('error', onError);
       win.addEventListener('unhandledrejection', onRejection);
-      win.addEventListener('pagehide', onHide);
-      onViewport();
+      if (profile) onViewport(profile.now);
       return () => {
         win.cancelAnimationFrame(raf);
         clearInterval(tick);
-        doc.removeEventListener('visibilitychange', onVisibility);
-        win.visualViewport?.removeEventListener('resize', onViewport);
-        win.removeEventListener('resize', onViewport);
+        offPage?.();
+        offProfile?.();
         win.removeEventListener('error', onError);
         win.removeEventListener('unhandledrejection', onRejection);
-        win.removeEventListener('pagehide', onHide);
         con.warn = warn;
         con.error = error;
       };

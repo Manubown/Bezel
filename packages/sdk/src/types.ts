@@ -50,6 +50,8 @@ export interface MatchInfo {
   tiles: readonly Tile[];
   /** Layout bounds. */
   bounds: Rect;
+  /** The Game's `Manifest.states`, frozen with the Match. */
+  states?: 'latest';
 }
 
 /**
@@ -126,6 +128,12 @@ export interface Manifest {
   seats?: 'ends' | 'tiles' | 'controllers';
   /** Default 60; 0 = event-driven host, no tick. */
   tickHz?: number;
+  /**
+   * Absent: every state arrives, in order. `'latest'`: each published state is the whole picture for its recipient,
+   * so views may skip states and never see an older one after a newer one. Only a Game whose every published state
+   * is complete for its recipient may say it (a Game that publishes deltas may not).
+   */
+  states?: 'latest';
   /** Bundle entry paths; may be the same file. */
   host: string;
   view: string;

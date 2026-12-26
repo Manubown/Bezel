@@ -41,10 +41,10 @@ describe('Session over MemoryHub', () => {
     const hostNow = () => 1_000_000 + Date.now();
     const peerNow = () => Date.now(); // true offset = 1_000_000
 
-    const host = hostSession(hub.connect('h'), info('d0'), hostNow);
-    const p1 = joinSession(hub.connect('p1'), info('d1'), peerNow);
+    const host = hostSession(hub.connect('h'), info('d0'), { localNow: hostNow });
+    const p1 = joinSession(hub.connect('p1'), info('d1'), { localNow: peerNow });
     vi.advanceTimersByTime(100);
-    const p2 = joinSession(hub.connect('p2'), info('d2'), peerNow);
+    const p2 = joinSession(hub.connect('p2'), info('d2'), { localNow: peerNow });
     vi.advanceTimersByTime(3000);
 
     expect([host.status, p1.status, p2.status]).toEqual(['ready', 'ready', 'ready']);
@@ -93,6 +93,30 @@ describe('Session over MemoryHub', () => {
       { data: 'd1 to d2', from: 'd1' },
       { data: 'd1 to all', from: 'd1' },
     ]);
+  });
+
+  it('a latest send travels as one to and from the Host; a Peer’s message the Host passes on travels ordered', () => {
+    const { hub, host, p1, p2 } = table();
+    const atHost = inbox(host);
+    const atP1 = inbox(p1);
+    const atP2 = inbox(p2);
+    const offered: string[] = [];
+    // Every latest message from the Host is lost; every one to it passes.
+    hub.latest(({ from, to, nth }) => {
+      offered.push(`${from}>${to} #${nth}`);
+      return from === 'h' ? 'drop' : 0;
+    });
+
+    host.send('app', 'lost state', 'd1', 'latest');
+    host.send('app', 'event', 'd1');
+    p1.send('app', 'up', 'd0', 'latest');
+    p1.send('app', 'across', 'd2', 'latest');
+    vi.advanceTimersByTime(100);
+
+    expect(atP1).toEqual([{ data: 'event', from: 'd0' }]);
+    expect(atHost).toEqual([{ data: 'up', from: 'd1' }]);
+    expect(atP2).toEqual([{ data: 'across', from: 'd1' }]);
+    expect(offered).toEqual(['h>p1 #1', 'p1>h #1', 'p1>h #2']);
   });
 
   it('a Device that drops and reconnects under a new connection takes over its entry', () => {

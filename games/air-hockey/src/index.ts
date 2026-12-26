@@ -105,6 +105,12 @@ export type AirHockeyState = {
   wait: number;
   /** The human sides play waits for until they first touch their Tile; nothing but the paddles moves meanwhile. Empty once play runs. */
   hold: Side[];
+  /**
+   * How many times in play the puck has come to lie against a paddle: a hit (`toneOf`). A count, not something read
+   * off one state: the puck lies against the paddle that struck it for that step alone, so a view that skips the
+   * state still hears the hit, and never takes the turn it made for a bounce off a wall.
+   */
+  hits: number;
 };
 
 /** Views send nothing. */
@@ -210,16 +216,21 @@ function table(m: MatchInfo) {
   };
 }
 
+/** Whether `puck` lies against one of `pads`: the host leaves a struck puck exactly a puck and a paddle apart. */
+const against = (puck: P, pads: readonly P[]): boolean => pads.some((pad) => Math.hypot(puck.x - pad.x, puck.y - pad.y) <= AIR_HOCKEY.puck + AIR_HOCKEY.paddle + 1e-6);
+
 /** What a view plays (spec outside-view D12): a paddle meeting the puck, a bounce off a wall, a goal, the goal that wins. */
 export type Tone = 'hit' | 'wall' | 'goal' | 'win';
 
 /**
  * The tone the view on `tile` asks for as its state goes from `prev` to `next`, read off the two states (the host
  * publishes states, not events: ADR-0003). A goal is the score going up, the win the goal that reaches
- * `AIR_HOCKEY.win`: both on every Tile. A hit is the puck coming to lie against a paddle (the host leaves a struck
- * puck exactly a puck and a paddle apart), once while the paddle keeps against it; a bounce is the puck turning along
- * either axis without a paddle; each on the Tile the puck is on, on both while it straddles the gap between them. Not
- * at a serve (the puck back at rest), nor while play holds, nor without an earlier state, nor with the sound off.
+ * `AIR_HOCKEY.win`: both on every Tile. A hit is `hits` going up (the puck coming to lie against a paddle, once while
+ * the paddle keeps against it); a bounce is the puck turning along either axis away from a paddle; each on the Tile
+ * the puck is on, on both while it straddles the gap between them. Not at a serve (the puck back at rest), nor while
+ * play holds, nor without an earlier state, nor with the sound off. Each is read off a count or off the puck's
+ * heading, which holds until the next turn, never off one state alone: a view that skips states still hears each,
+ * unless the puck turned twice along one axis between two states it showed.
  */
 export function toneOf(prev: AirHockeyState | undefined, next: AirHockeyState, tile: Tile | undefined, sound: boolean): Tone | undefined {
   if (!sound || !prev) return undefined;
@@ -229,8 +240,9 @@ export function toneOf(prev: AirHockeyState | undefined, next: AirHockeyState, t
   const r = AIR_HOCKEY.puck;
   const p = new Surface({ id: tile.deviceId, x: tile.x, y: tile.y, w: tile.w, h: tile.h, rot: tile.rot }, 1).worldToLocal(next.puck);
   if (p.x <= -r || p.x >= tile.w + r || p.y <= -r || p.y >= tile.h + r) return undefined;
-  const against = (s: AirHockeyState): boolean => s.pads.some((pad) => Math.hypot(s.puck.x - pad.x, s.puck.y - pad.y) <= r + AIR_HOCKEY.paddle + 1e-6);
-  if (against(next)) return against(prev) ? undefined : 'hit';
+  if (next.hits > prev.hits) return 'hit';
+  // A paddle still against the puck turned it, not a wall.
+  if (against(next.puck, next.pads)) return undefined;
   if (prev.puck.vx * next.puck.vx < 0 || prev.puck.vy * next.puck.vy < 0) return 'wall';
   return undefined;
 }
@@ -330,6 +342,9 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
     templates: ['column', 'row'], // end to end first: the lobby lays the phones in the first arrangement a Game names
     bots: true,
     tickHz: 60,
+    // Each state is the whole table, and `toneOf` reads every tone off a count (`score`, `hits`) or off the puck's
+    // heading: a view may skip states and still sounds each, as `toneOf` says.
+    states: 'latest',
     host: './index.js',
     view: './index.js',
   },
@@ -371,6 +386,10 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
     let aim = 0;
     /** The human sides play waits for: every one until it first touches. */
     const hold = new Set(([0, 1] as const).filter((s) => fingers[s] !== undefined));
+    /** The state's `hits`. */
+    let hits = 0;
+    /** Whether the puck lay against a paddle in the last state published: a hit counts once while the paddle keeps against it. */
+    let touching = false;
 
     const serve = (toward: Side): void => {
       const angle = (rand() * 2 - 1) * AIR_HOCKEY.maxServeAngle;
@@ -438,7 +457,10 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
       if ((puck[A] - T.mid[A]) * T.into[s] < 0 && (puck[A] - pads[s][A]) * T.into[s] > 0) return { x: puck.x, y: puck.y };
       return home(s);
     };
-    const snapshot = (): AirHockeyState => ({ puck: { ...puck }, pads: [{ ...pads[0] }, { ...pads[1] }], score: [score[0], score[1]], wait, hold: [...hold] });
+    const publish = (): void => {
+      touching = against(puck, pads);
+      ctx.publish({ puck: { ...puck }, pads: [{ ...pads[0] }, { ...pads[1] }], score: [score[0], score[1]], wait, hold: [...hold], hits });
+    };
 
     serve(match.seed & 1 ? 1 : 0);
     return {
@@ -460,7 +482,7 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
       },
       // Nothing moved while paused; the views get the puck where it stopped, stamped now.
       onResume() {
-        ctx.publish(snapshot());
+        publish();
       },
       tick(dt, now) {
         // A bot's paddle first: at most its speed, toward where it means to meet the puck.
@@ -479,11 +501,13 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
         if (hold.size > 0) {
           from[0] = { ...pads[0] };
           from[1] = { ...pads[1] };
-          ctx.publish(snapshot());
+          publish();
           return;
         }
 
         const was = { x: puck.x, y: puck.y };
+        /** The rest the puck had left as the step began: a serve this step sets it anew. */
+        const rest = wait;
         const resting = wait > 0;
         if (resting) wait = Math.max(0, wait - dt);
         else {
@@ -518,7 +542,7 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
           if (score[scorer] >= AIR_HOCKEY.win) {
             puck = { ...T.mid, vx: 0, vy: 0 };
             wait = 0;
-            ctx.publish(snapshot());
+            publish();
             const result: MatchResult = { scores: { [players[0]]: score[0], [players[1]]: score[1] }, ranking: [players[scorer], players[lost]] };
             ctx.end(result);
             return;
@@ -528,7 +552,9 @@ export default defineGame<AirHockeyState, AirHockeyMessage>({
           slow += dt;
           if (slow >= AIR_HOCKEY.stallFor) serve((puck[A] - T.mid[A]) * T.into[0] < 0 ? 0 : 1);
         } else slow = 0;
-        ctx.publish(snapshot());
+        // A hit: the puck come to lie against a paddle since the last state, not where a serve put it back at rest.
+        if (wait <= rest && !touching && against(puck, pads)) hits++;
+        publish();
       },
     };
   },

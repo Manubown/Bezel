@@ -157,7 +157,9 @@ export type Tone = 'hit' | 'wall' | 'goal' | 'win';
  * publishes states, not events: ADR-0003). A point is the score going up, the win the point that reaches `PONG.win`:
  * both on every Tile. A return is the ball turning across (only a paddle turns it without a point), a bounce the ball
  * turning up or down: each on the Tile the ball is on, on both while it straddles the gap between two. Nothing without
- * an earlier state or with the sound off.
+ * an earlier state or with the sound off. Each is read off the score or off the ball's heading, which holds until the
+ * next return or bounce, never off one state alone: a view that skips states still hears each, unless the ball
+ * crossed the whole table between two states it showed.
  */
 export function toneOf(prev: PongState | undefined, next: PongState, tile: Tile | undefined, sound: boolean): Tone | undefined {
   if (!sound || !prev) return undefined;
@@ -256,6 +258,9 @@ export default defineGame<PongState, never>({
     players: { min: 2, max: 2 },
     templates: ['row'],
     bots: true,
+    // Each state is the whole table, and `toneOf` reads every tone off the score or off the ball's heading: a view may
+    // skip states and still sounds each, as `toneOf` says.
+    states: 'latest',
     host: './index.js',
     view: './index.js',
   },

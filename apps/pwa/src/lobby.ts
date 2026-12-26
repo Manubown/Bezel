@@ -1,7 +1,7 @@
 import type { DeviceId, RosterEntry, Session, SessionStatus } from '@mgc/core';
-import { Surface, TEMPLATE_IDS, buildLayout, isLayout, type DeviceRect, type Layout, type Rect, type TemplateId } from '@mgc/layout';
+import { Surface, TEMPLATE_IDS, buildLayout, isLayout, type Layout, type Rect, type TemplateId } from '@mgc/layout';
 import type { Device, Manifest, MatchInfo, Player, PlayerId, Range, Tile } from '@mgc/sdk';
-import { templatesOf } from './gamelist';
+import { firstPick, templatesOf } from './gamelist';
 
 /** The lobby's Session channel: Host → Peers the lobby state, Peer → Host who sits there. */
 const LOBBY_CHANNEL = 'lobby';
@@ -11,17 +11,34 @@ const DEFAULT_TICK_HZ = 60;
 const SLOTS = 2;
 /** A bot Player's name until the Host gives it another. */
 const BOT_NAME = 'Bot';
+/** A Peer's `refusal` and `againRefusal`: only the Host starts a Match. */
+const PEER: Refusal = { why: 'peer' };
 
 export type Role = Device['role'];
 /** Where a Game's Players come from: `Manifest.seats`. */
 export type Seats = NonNullable<Manifest['seats']>;
 
-/** A Player slot: who plays at the first (slot 0) or the last (slot 1) Tile in Tile order. */
-export interface Slot {
-  /** The slot's Tile Device; none for slot 1 with a single Tile (it can only be a bot), or with no Tiles. */
-  readonly deviceId: DeviceId | undefined;
-  /** The bot, else the human seated at `deviceId`; undefined while nobody plays there. */
+/** Why the Host's Start, or Play again, would be refused now, as data. The words players read are `refusalWords` (`words.ts`). `phone`: the 1-based number of the Device's Tile when it has one. `game`: the Game's name. */
+export type Refusal =
+  | { readonly why: 'peer' | 'running' | 'no-game' | 'same-player' | 'nothing-to-repeat' | 'table-changed' }
+  | { readonly why: 'bot'; readonly game: string }
+  | { readonly why: 'count'; readonly game: string; readonly of: 'tiles' | 'controllers' | 'players'; readonly need: Range; readonly have: number }
+  | { readonly why: 'small'; readonly game: string; readonly phone: number; readonly mm: { readonly w: number; readonly h: number }; readonly min: { readonly w: number; readonly h: number } }
+  | { readonly why: 'joining' | 'left' | 'arrived'; readonly phone: number | undefined; readonly name: string };
+
+/** One row of the Players list, as the Host's sheet shows it. */
+export interface Seat {
+  /** 1-based. */
+  readonly n: number;
+  /** undefined: an empty row. */
   readonly player: Player | undefined;
+  /**
+   * Where the Player plays, or why the row is empty. `phone`: the 1-based Tile number. `bot`: a bot of the frozen Match
+   * (in the lobby a bot's row says nothing: its Bot chip is pressed). `none`: nothing to say.
+   */
+  readonly at: { readonly kind: 'phone'; readonly phone: number } | { readonly kind: 'bot' | 'controller' | 'no-phone' | 'joining' | 'add-bot' | 'none' };
+  /** The row's Bot chip, when it has one. */
+  readonly bot?: { readonly slot: number; readonly on: boolean };
 }
 
 /**
@@ -35,25 +52,40 @@ export interface Lobby {
   /** This Device's Tile in `layout`, at its px/mm; undefined when it has none. */
   readonly surface: Surface | undefined;
   /**
-   * Who plays if the Host starts now, Player 1 first: those given to `setPlayers`, else the Player
-   * of each slot (`slots`). A human carries the Device it sits at (`deviceId`), a bot `bot: true`.
+   * Who plays if the Host starts now, Player 1 first: those given to `setPlayers`, else those the seat policy
+   * (`seats`) seats. A human carries the Device it sits at (`deviceId`), a bot `bot: true`.
    */
   readonly players: readonly Player[];
-  /** Always two: who plays at the first and at the last Tile. */
-  readonly slots: readonly Slot[];
+  /**
+   * The Players list, row by row, per seat policy: at the ends a row per slot, an empty one only where a bot could take it;
+   * on the Tiles a row per Player, then one to add the first bot that is not on; on the Controllers a row per Player. While
+   * a Match is frozen, that Match's Players. A Peer does not know whether the picked Game takes bots: it lists the rows with a Player.
+   */
+  readonly lineup: readonly Seat[];
   /** The Device a Player sits at, if any. */
   seatOf(playerId: PlayerId): DeviceId | undefined;
   /** Set by `start`, deep-frozen and identical on every Device, until the Host's `close`. */
   readonly match: MatchInfo | undefined;
   /** The manifest id of the Game `match` runs; set and cleared with it. */
   readonly game: string | undefined;
-  /** Host: the manifest id of the Game picked for the next Start (`setGame`), kept across a reload of its page; undefined on a Peer. */
-  readonly picked: string | undefined;
+  /** Host: the Game picked for the next Start (`setGame`), its id kept across a reload of its page; undefined on a Peer, and while the Host offers no Game. */
+  readonly picked: Manifest | undefined;
+  /** The templates the picked Game names (`templatesOf`), the ones `setTemplate` takes; every template until one is picked, and on a Peer. */
+  readonly templates: readonly TemplateId[];
+  /** Whether the picked Game takes Controllers; true until one is picked, and on a Peer. */
+  readonly takesControllers: boolean;
   /** Where the Players come from, after the picked Game's manifest (`setGame`); `'ends'` until one is picked. */
   readonly seats: Seats;
   /** A Device's role in the next Match, as the Host set it (`setRole`); `'tile'` unless marked a Controller. */
   roleOf(deviceId: DeviceId): Role;
-  /** `layout`, `players`, a role, or `match` changed. */
+  /**
+   * Why `start` would be refused now; undefined when it would start. It follows the lobby and the Session as they are when
+   * read: a phone that becomes ready can clear it.
+   */
+  readonly refusal: Refusal | undefined;
+  /** Why `startAgain` would be refused now; undefined when it would start. */
+  readonly againRefusal: Refusal | undefined;
+  /** `layout`, `players`, a role, the picked Game, or `match` changed. */
   onChange(handler: () => void): () => void;
 
   // Host only: no-ops on a Peer, and ignored while `match` is set.
@@ -83,30 +115,40 @@ export interface Lobby {
   /** Replaces the default Players until the Tiles or a bot change; a name stays with its Player id. */
   setPlayers(players: readonly Player[]): void;
   /**
-   * Host only: picks `game` (`setGame`), so it is never refused for the template, checks the present
-   * Devices against it, then freezes the Match and sends it to every Device. Throws an Error whose message
-   * is the reason when it cannot (on a Peer, always).
+   * Host only: freezes the Match of the picked Game on the present Devices and sends it to every Device. Picking the Game
+   * laid the phones in a template it names, so it is never refused for the template. Undefined, and nothing changed,
+   * exactly when `refusal` is set (on a Peer, always).
    */
-  start(game: Manifest): MatchInfo;
+  start(): MatchInfo | undefined;
   /**
-   * Host only: Play again. Starts the last Match's Game through `start`, on the condition that the Session's Devices,
+   * Host only: Play again. Picks the last Match's Game again and starts it, on the condition that the Session's Devices,
    * Players and Tiles are still the last Match's, so the new Match has the same Players, Layout and bots and differs only in its id
-   * and seed. Throws an Error whose message is the reason when it cannot (on a Peer, always).
+   * and seed. Undefined, and nothing changed, exactly when `againRefusal` is set (on a Peer, always).
    */
-  startAgain(): MatchInfo;
+  startAgain(): MatchInfo | undefined;
   /** Host only: the Match is over. `match` clears on every Device and the lobby takes changes again. */
   close(): void;
 }
 
+/** `openLobby`'s options; a Peer's lobby takes none of them. */
+interface LobbyOptions {
+  /** The Games this phone offers (`gameList`). */
+  games?: readonly Manifest[];
+  /** This Device's last pick on an earlier visit (`lastgame.ts`). */
+  remembered?: string | undefined;
+  store?: LobbyStore;
+}
+
 /**
- * `playerId`: the persisted id of the Player who sits at this Device. `store`, on the Host only: where
- * its decisions outlive a reload of the page. A Host lobby with a saved configuration takes the
- * template, Game, seats and bots at once; each Device of the saved Tile order takes its place and role
+ * `playerId`: the persisted id of the Player who sits at this Device. A Host lobby picks its first Game itself among
+ * `games` (`firstPick`): this Session's pick before a reload of the page, else `remembered`, else Pong; with no `games`,
+ * none. `store`, on the Host only: where its decisions outlive a reload of the page. A Host lobby with a saved
+ * configuration takes the template, Game, seats and bots at once; each Device of the saved Tile order takes its place and role
  * when it appears in the roster, Devices the order does not name follow as usual, and the first order
  * set by hand (`setOrder`, `move`) forgets the places of those not back yet.
  */
-export function openLobby(session: Session, pxPerMm: number, playerId: PlayerId, store?: LobbyStore): Lobby {
-  return session.role === 'host' ? new HostLobby(session, pxPerMm, playerId, store) : new PeerLobby(session, pxPerMm, playerId);
+export function openLobby(session: Session, pxPerMm: number, playerId: PlayerId, options: LobbyOptions = {}): Lobby {
+  return session.role === 'host' ? new HostLobby(session, pxPerMm, playerId, options) : new PeerLobby(session, pxPerMm, playerId);
 }
 
 /** The Host's lobby decisions, saved across a reload of its page: nothing derived from them, never a Match. */
@@ -167,11 +209,13 @@ abstract class LobbyBase {
   layout: Layout | undefined;
   surface: Surface | undefined;
   players: readonly Player[] = [];
-  slots: readonly Slot[] = slotsOf(undefined, []);
+  lineup: readonly Seat[] = [];
   seats: Seats = 'ends';
   match: MatchInfo | undefined;
   game: string | undefined;
-  picked: string | undefined;
+  picked: Manifest | undefined;
+  templates: readonly TemplateId[] = TEMPLATE_IDS;
+  takesControllers = true;
   private controllers: readonly DeviceId[] = [];
   private readonly listeners = new Set<() => void>();
   private shown = '';
@@ -202,14 +246,15 @@ abstract class LobbyBase {
     }
     this.layout = s.layout;
     this.players = s.players;
-    this.slots = slotsOf(s.layout, s.players);
     this.controllers = s.controllers;
     this.seats = s.seats;
     this.match = s.match;
     this.game = s.game;
-    const key = JSON.stringify([s.layout, s.players, s.controllers, s.seats, s.match?.matchId]);
+    const bots = this.picked?.bots === true;
+    const key = JSON.stringify([s.layout, s.players, s.controllers, s.seats, s.match?.matchId, this.picked?.id, bots]);
     if (key === this.shown) return;
     this.shown = key;
+    this.lineup = lineupOf(s, bots);
     this.listeners.forEach((h) => h());
   }
 }
@@ -217,10 +262,6 @@ abstract class LobbyBase {
 /** Builds the Layout from the present Tile Devices in Tile order and decides everything a Peer shows. */
 class HostLobby extends LobbyBase implements Lobby {
   private template: TemplateId = 'row';
-  /** The templates the picked Game names (`templatesOf`); every one until a Game is picked. */
-  private allowed: readonly TemplateId[] = TEMPLATE_IDS;
-  /** Whether the picked Game takes Controllers; until a Game is picked, any phone can be one. */
-  private takesControllers = true;
   private readonly roles = new Map<DeviceId, Role>();
   /** The Tile order, `setOrder`'s or the saved one: Devices in the Tile role only, present or not. */
   private order: DeviceId[] = [];
@@ -245,26 +286,26 @@ class HostLobby extends LobbyBase implements Lobby {
   private sent = '';
   /** Peers present when the state was last sent. */
   private reached = new Set<DeviceId>();
+  /** Where the Host's decisions outlive a reload of its page. */
+  private readonly store: LobbyStore | undefined;
   /** The configuration last given to `store`, as JSON. */
   private stored = '';
 
-  constructor(
-    session: Session,
-    pxPerMm: number,
-    playerId: PlayerId,
-    private readonly store: LobbyStore | undefined,
-  ) {
+  constructor(session: Session, pxPerMm: number, playerId: PlayerId, options: LobbyOptions) {
     super(session, pxPerMm);
-    const saved = store?.load();
+    this.store = options.store;
+    const saved = this.store?.load();
     if (saved) {
       this.template = saved.template;
       for (const [id, role] of Object.entries(saved.roles)) this.roles.set(id, role);
       this.order = [...new Set(saved.order)].filter((id) => this.assigned(id) === 'tile');
       for (const id of this.order) this.pending.add(id);
-      this.picked = saved.game;
       this.seats = saved.seats;
       for (const slot of saved.bots) this.bots.add(slot);
     }
+    // The saved pick, picked again, keeps the template the Host chose for it.
+    const first = firstPick(options.games ?? [], [saved?.game, options.remembered]);
+    if (first) this.pick(first, first.id === saved?.game);
     this.seatIds.set(session.self.deviceId, playerId);
     session.onChange(() => this.refresh());
     session.onMessage(LOBBY_CHANNEL, (data, from) => {
@@ -277,25 +318,11 @@ class HostLobby extends LobbyBase implements Lobby {
   }
 
   setGame(game: Manifest): void {
-    if (this.frozen) return;
-    const seats = game.seats ?? 'ends';
-    this.allowed = templatesOf(game);
-    this.takesControllers = game.controllers.max > 0;
-    // Picked anew, a Game lays the phones in the first template it names; picked again, in the one the Host chose for it.
-    const template = game.id === this.picked && this.allowed.includes(this.template) ? this.template : this.allowed[0]!;
-    // A Game that takes no Controllers has every phone on the table: the roles the Host set are forgotten.
-    const forgetRoles = !this.takesControllers && this.roles.size > 0;
-    if (game.id === this.picked && seats === this.seats && template === this.template && !forgetRoles) return;
-    this.picked = game.id;
-    if (seats !== this.seats) this.chosen = undefined;
-    this.seats = seats;
-    this.template = template;
-    if (forgetRoles) this.roles.clear();
-    this.refresh();
+    if (!this.frozen && this.pick(game, game.id === this.picked?.id)) this.refresh();
   }
 
   setTemplate(template: TemplateId): void {
-    if (this.frozen || template === this.template || !this.allowed.includes(template)) return;
+    if (this.frozen || template === this.template || !this.templates.includes(template)) return;
     this.template = template;
     this.refresh();
   }
@@ -345,14 +372,74 @@ class HostLobby extends LobbyBase implements Lobby {
     this.refresh();
   }
 
-  start(game: Manifest): MatchInfo {
-    if (this.frozen) throw new Error('A game is already running');
-    // Starting a Game picks it: the phones lie in a template it names before anything is checked.
-    this.setGame(game);
+  get refusal(): Refusal | undefined {
+    if (this.frozen) return { why: 'running' };
+    if (!this.picked) return { why: 'no-game' };
+    return this.refusalOf(this.picked, this.session.roster().filter((e) => e.present));
+  }
+
+  get againRefusal(): Refusal | undefined {
+    if (!this.last) return { why: 'nothing-to-repeat' };
+    if (this.frozen) return { why: 'running' };
+    const { match, game } = this.last;
+    const present = this.session.roster().filter((e) => e.present);
+    const gone = match.devices.find((d) => !present.some((e) => e.info.deviceId === d.deviceId));
+    if (gone) return { why: 'left', phone: tileNumber(match.tiles.findIndex((t) => t.deviceId === gone.deviceId)), name: gone.name };
+    const joined = present.find((e) => !match.devices.some((d) => d.deviceId === e.info.deviceId));
+    if (joined) return { why: 'arrived', phone: tileNumber(this.layout?.devices.findIndex((d) => d.id === joined.info.deviceId) ?? -1), name: joined.info.name };
+    // The same Devices, but the Host decided otherwise since (a template, an order, a bot, a name): that is Start.
+    const seating = (players: readonly Player[], tiles: readonly Tile[]): string =>
+      JSON.stringify([players.map((p) => [p.playerId, p.name, p.deviceId, p.bot]), tiles.map((t) => [t.deviceId, t.x, t.y, t.w, t.h, t.rot])]);
+    const tiles = (this.layout?.devices ?? []).map((r): Tile => ({ deviceId: r.id, x: r.x, y: r.y, w: r.w, h: r.h, rot: r.rot }));
+    if (seating(this.players, tiles) !== seating(match.players, match.tiles)) return { why: 'table-changed' };
+    return this.refusalOf(game, present);
+  }
+
+  start(): MatchInfo | undefined {
+    const game = this.picked;
+    return game && this.refusal === undefined ? this.freeze(game) : undefined;
+  }
+
+  startAgain(): MatchInfo | undefined {
+    const last = this.last;
+    if (!last || this.againRefusal !== undefined) return undefined;
+    // Play again picks the last Match's Game again: the next Start is that Game's too.
+    this.setGame(last.game);
+    return this.freeze(last.game);
+  }
+
+  close(): void {
+    if (!this.frozen) return;
+    this.frozen = undefined;
+    this.refresh();
+  }
+
+  /**
+   * Picks `game` (`setGame`); `again`: it was the pick already, before a reload of the page too. Picked anew, a Game lays the
+   * phones in the first template it names; picked again, in the one the Host chose for it. A Game that takes no Controllers
+   * has every phone on the table: the roles the Host set are forgotten. Whether anything changed.
+   */
+  private pick(game: Manifest, again: boolean): boolean {
+    const seats = game.seats ?? 'ends';
+    const templates = templatesOf(game);
+    const takesControllers = game.controllers.max > 0;
+    const template = again && templates.includes(this.template) ? this.template : templates[0]!;
+    const forgetRoles = !takesControllers && this.roles.size > 0;
+    if (game === this.picked && seats === this.seats && template === this.template && !forgetRoles) return false;
+    this.picked = game;
+    this.templates = templates;
+    this.takesControllers = takesControllers;
+    if (seats !== this.seats) this.chosen = undefined;
+    this.seats = seats;
+    this.template = template;
+    if (forgetRoles) this.roles.clear();
+    return true;
+  }
+
+  /** Freezes the Match of `game` on the present Devices, sends it to every Device, and keeps it for Play again. */
+  private freeze(game: Manifest): MatchInfo {
     const present = this.session.roster().filter((e) => e.present);
     const tiles = this.layout?.devices ?? [];
-    const refusal = this.refusal(game, present, tiles);
-    if (refusal !== undefined) throw new Error(refusal);
     const tileOf = new Map(tiles.map((r): [DeviceId, Tile] => [r.id, { deviceId: r.id, x: r.x, y: r.y, w: r.w, h: r.h, rot: r.rot }]));
     const devices = present.map(({ info }): Device => {
       const tile = tileOf.get(info.deviceId);
@@ -363,6 +450,7 @@ class HostLobby extends LobbyBase implements Lobby {
       matchId: crypto.randomUUID(),
       seed: crypto.getRandomValues(new Uint32Array(1))[0]!,
       tickHz: game.tickHz ?? DEFAULT_TICK_HZ,
+      ...(game.states && { states: game.states }),
       players: this.players.map((p) => ({ ...p })),
       devices,
       tiles: [...tileOf.values()],
@@ -373,35 +461,6 @@ class HostLobby extends LobbyBase implements Lobby {
     this.last = { match, game };
     this.refresh();
     return match;
-  }
-
-  startAgain(): MatchInfo {
-    if (!this.last) throw new Error('No game to play again');
-    if (this.frozen) throw new Error('A game is already running');
-    const { match, game } = this.last;
-    const present = this.session.roster().filter((e) => e.present);
-    const gone = match.devices.find((d) => !present.some((e) => e.info.deviceId === d.deviceId));
-    if (gone) {
-      const i = match.tiles.findIndex((t) => t.deviceId === gone.deviceId);
-      throw new Error(`${i >= 0 ? `Phone ${i + 1}` : gone.name} is no longer at the table`);
-    }
-    const joined = present.find((e) => !match.devices.some((d) => d.deviceId === e.info.deviceId));
-    if (joined) {
-      const i = this.layout?.devices.findIndex((d) => d.id === joined.info.deviceId) ?? -1;
-      throw new Error(`${i >= 0 ? `Phone ${i + 1}` : joined.info.name} joined the table after the last game`);
-    }
-    // The same Devices, but the Host decided otherwise since (a template, an order, a bot, a name): that is Start.
-    const lineup = (players: readonly Player[], tiles: readonly Tile[]): string =>
-      JSON.stringify([players.map((p) => [p.playerId, p.name, p.deviceId, p.bot]), tiles.map((t) => [t.deviceId, t.x, t.y, t.w, t.h, t.rot])]);
-    const tiles = (this.layout?.devices ?? []).map((r): Tile => ({ deviceId: r.id, x: r.x, y: r.y, w: r.w, h: r.h, rot: r.rot }));
-    if (lineup(this.players, tiles) !== lineup(match.players, match.tiles)) throw new Error('The table changed since the last game');
-    return this.start(game);
-  }
-
-  close(): void {
-    if (!this.frozen) return;
-    this.frozen = undefined;
-    this.refresh();
   }
 
   private assigned(deviceId: DeviceId): Role {
@@ -445,7 +504,7 @@ class HostLobby extends LobbyBase implements Lobby {
   /** Gives the Host's decisions to `store` when one of them changed. */
   private save(): void {
     if (!this.store) return;
-    const saved: SavedLobby = { template: this.template, order: this.tileOrder(), roles: Object.fromEntries(this.roles), game: this.picked, seats: this.seats, bots: [...this.bots].sort() };
+    const saved: SavedLobby = { template: this.template, order: this.tileOrder(), roles: Object.fromEntries(this.roles), game: this.picked?.id, seats: this.seats, bots: [...this.bots].sort() };
     const json = JSON.stringify(saved);
     if (json === this.stored) return;
     this.stored = json;
@@ -508,32 +567,31 @@ class HostLobby extends LobbyBase implements Lobby {
     this.reached = peers;
   }
 
-  /** Why `game` cannot start on the present Devices, in the words players read (spec D5), or undefined if it can. */
-  private refusal(game: Manifest, present: readonly RosterEntry[], tiles: readonly DeviceRect[]): string | undefined {
-    if (!game.bots && this.players.some((p) => p.bot)) return `${game.name} cannot be played with a bot`;
+  /** Why `game` cannot start on the `present` Devices and the Tiles of `layout` (spec D5), or undefined if it can. */
+  private refusalOf(game: Manifest, present: readonly RosterEntry[]): Refusal | undefined {
+    const tiles = this.layout?.devices ?? [];
+    if (!game.bots && this.players.some((p) => p.bot)) return { why: 'bot', game: game.name };
     const controllers = present.filter((e) => this.assigned(e.info.deviceId) === 'controller').length;
-    const count = outside(game.tiles, tiles.length, TILES) ?? outside(game.controllers, controllers, CONTROLLERS);
-    if (count !== undefined) return `${game.name} needs ${count}`;
+    if (!within(game.tiles, tiles.length)) return { why: 'count', game: game.name, of: 'tiles', need: game.tiles, have: tiles.length };
+    if (!within(game.controllers, controllers)) return { why: 'count', game: game.name, of: 'controllers', need: game.controllers, have: controllers };
     const min = game.minTileMm;
     const small = min ? tiles.findIndex((t) => t.w < min.w || t.h < min.h) : -1;
     if (min && small >= 0) {
       const t = tiles[small]!;
-      return `Phone ${small + 1}’s screen is ${mm(t.w)} × ${mm(t.h)} mm; ${game.name} needs screens of at least ${mm(min.w)} × ${mm(min.h)} mm`;
+      return { why: 'small', game: game.name, phone: small + 1, mm: { w: t.w, h: t.h }, min: { w: min.w, h: min.h } };
     }
     const joining = present.find((e) => !e.sync.synced || !this.seatIds.has(e.info.deviceId));
-    if (joining) {
-      const i = tiles.findIndex((t) => t.id === joining.info.deviceId);
-      return `${i >= 0 ? `Phone ${i + 1}` : joining.info.name} is still joining`;
-    }
+    if (joining) return { why: 'joining', phone: tileNumber(tiles.findIndex((t) => t.id === joining.info.deviceId)), name: joining.info.name };
     const ids = new Set(this.players.map((p) => p.playerId));
-    if (ids.size !== this.players.length) return 'Two phones have the same Player id: clear this site’s data on one of them';
-    const players = outside(game.players, this.players.length, PLAYERS);
-    return players === undefined ? undefined : `${game.name} needs ${players}`;
+    if (ids.size !== this.players.length) return { why: 'same-player' };
+    return within(game.players, this.players.length) ? undefined : { why: 'count', game: game.name, of: 'players', need: game.players, have: this.players.length };
   }
 }
 
 /** Mirrors the Host's lobby; tells the Host who sits here on every `ready`, a re-attach's included. */
 class PeerLobby extends LobbyBase implements Lobby {
+  readonly refusal: Refusal = PEER;
+  readonly againRefusal: Refusal = PEER;
   private status: SessionStatus | undefined;
 
   constructor(
@@ -559,11 +617,11 @@ class PeerLobby extends LobbyBase implements Lobby {
   move(): void {}
   setBot(): void {}
   setPlayers(): void {}
-  start(): MatchInfo {
-    throw new Error('Only the first phone starts a game');
+  start(): undefined {
+    return undefined;
   }
-  startAgain(): MatchInfo {
-    throw new Error('Only the first phone starts a game');
+  startAgain(): undefined {
+    return undefined;
   }
   close(): void {}
 
@@ -572,8 +630,8 @@ class PeerLobby extends LobbyBase implements Lobby {
     this.status = this.session.status;
     if (this.status === was) return;
     if (this.status === 'ready') this.session.send(LOBBY_CHANNEL, { t: 'seat', playerId: this.playerId } satisfies SeatMessage);
-    // No Host: none yet, or closed. `reconnecting` keeps what the Host said, for a Match riding it out (`rejoin.ts`).
-    if (this.status === 'searching') this.show({ layout: undefined, players: [], controllers: [], seats: 'ends', match: undefined, game: undefined });
+    // No Host: none yet, closed, or the Session ended. `reconnecting` keeps what the Host said, for a Match riding it out (`play.ts`).
+    if (this.status === 'searching' || this.status === 'ended') this.show({ layout: undefined, players: [], controllers: [], seats: 'ends', match: undefined, game: undefined });
   }
 }
 
@@ -584,6 +642,26 @@ function defaultName(index: number): string {
 /** A bot Player's id: one per slot, the same in every Match. */
 function botId(slot: number): PlayerId {
   return `bot:${slot}`;
+}
+
+/** The slot of the bot Player `playerId` (`botId`); undefined for any other id. */
+function botSlot(playerId: PlayerId): number | undefined {
+  for (let slot = 0; slot < SLOTS; slot++) if (botId(slot) === playerId) return slot;
+  return undefined;
+}
+
+/** The first slot whose bot is not among `players`; undefined when both bots play. */
+function freeSlot(players: readonly Player[]): number | undefined {
+  for (let slot = 0; slot < SLOTS; slot++) if (!players.some((p) => p.bot && p.playerId === botId(slot))) return slot;
+  return undefined;
+}
+
+/** A Player slot: who plays at the first (slot 0) or the last (slot 1) Tile in Tile order. */
+interface Slot {
+  /** The slot's Tile Device; none for slot 1 with a single Tile (it can only be a bot), or with no Tiles. */
+  readonly deviceId: DeviceId | undefined;
+  /** The bot, else the human seated at `deviceId`; undefined while nobody plays there. */
+  readonly player: Player | undefined;
 }
 
 /** Each slot's Tile Device: the first and the last Tile; with one Tile, slot 1 has none. */
@@ -600,21 +678,50 @@ function slotsOf(layout: Layout | undefined, players: readonly Player[]): Slot[]
   }));
 }
 
-function mm(n: number): string {
-  return String(Math.round(n * 10) / 10);
+/**
+ * `Lobby.lineup` for what a lobby shows, as the Host's sheet lists it. `bots`: the picked Game takes bots, so a slot
+ * nobody plays gets a row a bot can take, and a Player's row a Bot chip.
+ */
+function lineupOf({ layout, players, seats, match }: Shown, bots: boolean): Seat[] {
+  if (match) {
+    const order = match.tiles.map((t) => t.deviceId);
+    return match.players.map((player, i): Seat => ({ n: i + 1, player, at: player.bot ? { kind: 'bot' } : seats === 'controllers' ? { kind: 'controller' } : phoneAt(order, player.deviceId) }));
+  }
+  // A Player per Controller phone: each phone marked a Controller gets a row.
+  if (seats === 'controllers') return players.map((player, i): Seat => ({ n: i + 1, player, at: { kind: 'controller' } }));
+  const order = (layout?.devices ?? []).map((d) => d.id);
+  if (seats === 'tiles') {
+    // A Player per phone on the table, then the bots that are on; a row to add the first bot that is not.
+    const rows = players.map((player, i): Seat => {
+      const slot = player.bot ? botSlot(player.playerId) : undefined;
+      return { n: i + 1, player, at: player.bot ? { kind: 'none' } : phoneAt(order, player.deviceId), ...(slot !== undefined && { bot: { slot, on: true } }) };
+    });
+    const free = bots ? freeSlot(players) : undefined;
+    return free === undefined ? rows : [...rows, { n: players.length + 1, player: undefined, at: { kind: 'add-bot' }, bot: { slot: free, on: false } }];
+  }
+  // A row per slot: an empty one only where a bot could take it; a bot's always, so it can be turned off.
+  return slotsOf(layout, players).flatMap((s, slot): Seat[] => {
+    const on = s.player?.bot === true;
+    if (!s.player && !bots) return [];
+    const at: Seat['at'] = on ? { kind: 'none' } : s.player ? phoneAt(order, s.deviceId) : { kind: s.deviceId === undefined ? 'no-phone' : 'joining' };
+    return [{ n: slot + 1, player: s.player, at, ...((bots || on) && { bot: { slot, on } }) }];
+  });
 }
 
-/** What a refusal counts, one and many, in the words players read: a Tile is a phone on the table, a Controller one in hand. */
-type Noun = readonly [one: string, many: string];
-const TILES: Noun = ['phone on the table', 'phones on the table'];
-const CONTROLLERS: Noun = ['phone in hand', 'phones in hand'];
-const PLAYERS: Noun = ['player', 'players'];
+/** Where a human plays: the 1-based place of `deviceId` in the Tile order `order`; nowhere to say when it is no Tile. */
+function phoneAt(order: readonly DeviceId[], deviceId: DeviceId | undefined): Seat['at'] {
+  const phone = tileNumber(deviceId === undefined ? -1 : order.indexOf(deviceId));
+  return phone === undefined ? { kind: 'none' } : { kind: 'phone', phone };
+}
 
-/** `undefined` when `n` is in `range`, else what the Game needs and what there is ("2 phones on the table; there is 1"). */
-function outside(range: Range, n: number, [one, many]: Noun): string | undefined {
-  if (n >= range.min && n <= range.max) return undefined;
-  const need = range.min === range.max ? (range.min === 0 ? `no ${many}` : `${range.min} ${range.min === 1 ? one : many}`) : `${range.min}–${range.max} ${many}`;
-  return `${need}; ${n === 0 ? 'there are none' : n === 1 ? 'there is 1' : `there are ${n}`}`;
+/** The 1-based Tile number of the Tile index `i`; undefined for -1 (no Tile). */
+function tileNumber(i: number): number | undefined {
+  return i >= 0 ? i + 1 : undefined;
+}
+
+/** Whether `n` is in `range`. */
+function within({ min, max }: Range, n: number): boolean {
+  return n >= min && n <= max;
 }
 
 function deepFreeze<T>(v: T): T {
@@ -698,13 +805,13 @@ function readDevice(v: unknown): Device | undefined {
 
 function readMatch(v: unknown): MatchInfo | undefined {
   if (!isObj(v)) return undefined;
-  const { matchId, seed, tickHz } = v;
+  const { matchId, seed, tickHz, states } = v;
   const players = all(v['players'], readPlayer);
   const devices = all(v['devices'], readDevice);
   const tiles = all(v['tiles'], readTile);
   const bounds = readRect(v['bounds']);
-  if (!isStr(matchId) || !isNum(seed) || !isNum(tickHz) || !players || !devices || !tiles || !bounds) return undefined;
-  return deepFreeze({ matchId, seed, tickHz, players, devices, tiles, bounds });
+  if (!isStr(matchId) || !isNum(seed) || !isNum(tickHz) || (states !== undefined && states !== 'latest') || !players || !devices || !tiles || !bounds) return undefined;
+  return deepFreeze({ matchId, seed, tickHz, ...(states === 'latest' && { states }), players, devices, tiles, bounds });
 }
 
 /** A `SavedLobby`; undefined when it is not one (another build wrote it). A Game id that is not a string is left out. */

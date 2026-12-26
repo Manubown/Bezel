@@ -4,7 +4,6 @@ import { buildLayout } from '@mgc/layout';
 import {
   defineGame,
   inProcessLink,
-  runMatch,
   type CloseReason,
   type Device,
   type DeviceId,
@@ -19,7 +18,6 @@ import {
   type MatchHandle,
   type MatchInfo,
   type MatchResult,
-  type NetFrame,
   type PauseReason,
   type PlayerId,
   type Sender,
@@ -27,9 +25,48 @@ import {
   type Up,
   type ViewContext,
 } from '../src';
+import { REAL_ENV } from '../src/env';
 import { SteppedFrames, headlessScreen, type HeadlessScreen, type HeadlessScreenOptions, type Matrix } from '../src/headless';
+import { openMatchRunWith, type HostChannel, type MatchRun } from '../src/match-run';
+import { taskLink, type LinkAdapter } from '../src/testing';
 
 export const TILE_MM = { w: 70, h: 150 };
+
+/** A frame in flight on a task-per-frame link of `ADAPTERS`: the delivery, the cancel of its zero-delay timer, and the `setTimeout` (the fake clock) that armed it. */
+interface Hop {
+  run: () => void;
+  cancel: () => void;
+  clock: typeof setTimeout;
+}
+
+/** Hops not run yet, oldest first: `settle` runs them without moving time, as in-process deliveries land in microtasks. */
+const hops = new Set<Hop>();
+
+/** Most hops one `settle` runs: a longer chain is a game and a platform answering each other forever. */
+const HOP_LIMIT = 1000;
+
+/**
+ * `taskLink`'s deferral in the harness: a zero-delay timer as by default, so frames flow whenever fake time moves, with
+ * the hop kept for `settle`. A fake clock arms a zero-delay timer set while it runs timers 1 ms on, so without the
+ * drain each hop of a chain would need time to move.
+ */
+function hop(run: () => void): void {
+  const timer = setTimeout(() => {
+    hops.delete(h);
+    run();
+  }, 0);
+  const h: Hop = { run, cancel: () => clearTimeout(timer), clock: setTimeout };
+  hops.add(h);
+}
+
+/**
+ * Every link adapter the Match runs on: in-process (microtask batches) and one task per frame, as an iframe delivers;
+ * `settle` and `step` land the latter's frames as they land the former's.
+ */
+export const ADAPTERS: readonly (readonly [name: string, adapter: LinkAdapter])[] = [
+  ['in-process', inProcessLink],
+  ['task-per-frame', (load) => taskLink(load, hop)],
+];
 
 /** A row of Tiles in the given order, then Controllers. */
 export function matchOf(o: { tiles: DeviceId[]; controllers?: DeviceId[]; tickHz?: number }): MatchInfo {
@@ -241,8 +278,13 @@ export function probeGame(
   return { game, rec };
 }
 
+/** One Device's page: its Session, the Match run on it, and what its Match did and drew. */
 export interface RigDevice {
-  handle: MatchHandle;
+  /** The page's Match run over its Session, named the rig's Match. */
+  run: MatchRun;
+  /** The runtime of the Match running here, for a test that drives it directly; throws while none runs. */
+  readonly handle: MatchHandle;
+  /** Every runtime event of this page's Matches, in order. */
   events: MatchEvent[];
   screen: HeadlessScreen;
   session: Session;
@@ -251,32 +293,34 @@ export interface RigDevice {
 export interface Rig {
   frames: SteppedFrames;
   devices: Map<DeviceId, RigDevice>;
-  /** Added to every Device's shared clock as `runMatch` sees it: a test's stand-in for a clock re-estimate. */
+  /** The hub every Session's connection is on: a test scripts its links here (`latest`, `sever`, …). */
+  hub: MemoryHub;
+  /** Added to every Device's shared clock as its Match run sees it: a test's stand-in for a clock re-estimate. */
   skewMs: number;
   /** The Host's shared clock, skew included. */
   sharedNow(): number;
   /**
-   * Peer `id`'s tab goes away: its connection leaves the hub and its
-   * `runMatch` stops with its page. Returns what it had; its Session still
-   * sends, from the stale connection.
+   * Peer `id`'s page goes: its Match run closes (its part of the Match as
+   * `link-lost`, and it hears its Session no more), then its connection leaves
+   * the hub. Returns what it had; its Session still sends, from the stale
+   * connection.
    */
   drop(id: DeviceId): RigDevice;
   /**
    * Peer `id` comes back as a new page: a new Session under a new peer id with
-   * the same `deviceId`, then, once that Session is ready, a new `runMatch` on
-   * a fresh screen in `devices`, as the app does.
+   * the same `deviceId`, and at once a new Match run on it over a fresh screen
+   * in `devices`, named the Match. The run begins it once that Session is
+   * ready, as in the app.
    */
   rejoin(id: DeviceId): void;
 }
 
-/** The channel the app would use for Match frames; the SDK never sees it. */
-const MATCH_CHANNEL = 'match';
-
 /**
  * One Session per Device of `match` over a MemoryHub (`host` hosts, the rest
- * join and sync), then `runMatch` on each with `send`/`deliver` bound to the
- * Session, as the app wires it: a Peer's frames go to the Host, and the Host
- * pauses on the loss of a Match Device. `host` gets `authority`.
+ * join and sync), then on each a Match run (`openMatchRunWith`) over that
+ * Session, named `match`, as the app opens it: the run begins the Match on
+ * every Device (`authority` on the Host) and sends a Peer's frames to the
+ * Host, and on the Host it pauses the Match on the loss of a Match Device.
  */
 export function startMatch(o: {
   game: Game;
@@ -285,7 +329,9 @@ export function startMatch(o: {
   latencyMs?: number;
   /** Per-Device module load; defaults to resolving `game` at once. */
   load?: (id: DeviceId) => Promise<{ default: Game }>;
-  /** Per Device, what `runMatch` opens its links through instead of the in-process link `base` (e.g. `tapLink(base)`). */
+  /** What every Device's links run on; default the in-process link. */
+  adapter?: LinkAdapter;
+  /** Per Device, what its Match run opens its links through instead of the adapter's link `base` (e.g. `tapLink(base)`). */
   link?: (id: DeviceId, base: LinkFactory) => LinkFactory;
   pxPerMm?: number;
   screen?: HeadlessScreenOptions;
@@ -308,70 +354,58 @@ export function startMatch(o: {
   if (unsynced.length > 0) throw new Error(`Sessions not ready: ${unsynced.map((s) => s.self.deviceId).join(', ')}`);
 
   const frames = new SteppedFrames();
-  const run = (id: DeviceId, session: Session): void => {
+  /** `session` as a Match run sees it: the Session itself, its shared clock `rig.skewMs` on. */
+  const channelOf = (session: Session): HostChannel => ({
+    self: session.self,
+    role: session.role,
+    get status() {
+      return session.status;
+    },
+    clock: { now: () => session.clock.now() + rig.skewMs },
+    roster: () => session.roster(),
+    send: (channel, data, to, delivery) => session.send(channel, data, to, delivery),
+    onMessage: (channel, handler) => session.onMessage(channel, handler),
+    onChange: (handler) => session.onChange(handler),
+    onDeviceLost: (handler) => session.onDeviceLost(handler),
+  });
+  /** A page of Device `id` on `session`: a fresh screen and a Match run named the Match, which begins it once `session` is ready. */
+  const openPage = (id: DeviceId, session: Session): void => {
     const fake = headlessScreen(frames, screen);
     const events: MatchEvent[] = [];
     const load = o.load ?? (() => Promise.resolve({ default: o.game }));
-    const base = inProcessLink(() => load(id));
-    const handle = runMatch({
-      link: o.link ? o.link(id, base) : base,
-      match: o.match,
-      self: { deviceId: id, pxPerMm, mount: fake.mount },
-      now: () => session.clock.now() + rig.skewMs,
-      send: (frame, to) => session.send(MATCH_CHANNEL, frame, id === o.host ? to : o.host),
-      onEvent: (e) => events.push(e),
-      ...(id === o.host && { authority: true }),
+    const base = (o.adapter ?? inProcessLink)(() => load(id));
+    const run = openMatchRunWith(channelOf(session), { self: { pxPerMm, mount: fake.mount }, link: () => (o.link ? o.link(id, base) : base), onEvent: (e) => events.push(e) }, REAL_ENV);
+    rig.devices.set(id, {
+      run,
+      get handle() {
+        const handle = run.handle();
+        if (!handle) throw new Error(`harness: no Match runs on ${id}`);
+        return handle;
+      },
+      events,
+      screen: fake,
+      session,
     });
-    session.onMessage(MATCH_CHANNEL, (data, from) => handle.deliver(data as NetFrame, from));
-    if (id === o.host) pauseOnDeviceLoss(session, o.match, handle);
-    rig.devices.set(id, { handle, events, screen: fake, session });
+    run.name(o.match);
   };
   const rig: Rig = {
     frames,
     devices: new Map(),
+    hub,
     skewMs: 0,
     sharedNow: () => sessions.get(o.host)!.clock.now() + rig.skewMs,
     drop(id) {
       const gone = rig.devices.get(id)!;
-      gone.handle.stop('link-lost');
+      gone.run.close();
       hub.disconnect(peerIdOf.get(gone.session)!);
       return gone;
     },
     rejoin(id) {
-      const session = join(id, joinSession);
-      const off = session.onChange(() => {
-        if (session.status !== 'ready') return;
-        off();
-        run(id, session);
-      });
+      openPage(id, join(id, joinSession));
     },
   };
-  for (const [id, session] of sessions) run(id, session);
+  for (const [id, session] of sessions) openPage(id, session);
   return rig;
-}
-
-/**
- * The Host app's pause policy (`apps/pwa/src/pause.ts`): the loss of a Match
- * Device pauses the Match naming it; the Match resumes once every lost Match
- * Device is back and has synced its clock (its new page runs its part by then).
- */
-function pauseOnDeviceLoss(session: Session, match: MatchInfo, handle: MatchHandle): void {
-  const inMatch = new Set(match.devices.map((d) => d.deviceId));
-  const lost = new Set<DeviceId>();
-  let waitingFor: DeviceId | undefined;
-  const follow = (): void => {
-    for (const e of session.roster()) if (e.present && e.sync.synced) lost.delete(e.info.deviceId);
-    const [next] = lost;
-    if (next === waitingFor) return;
-    waitingFor = next;
-    handle.setPaused(next === undefined ? null : { kind: 'device-lost', deviceId: next });
-  };
-  session.onDeviceLost((id) => {
-    if (!inMatch.has(id)) return;
-    lost.add(id);
-    follow();
-  });
-  session.onChange(follow);
 }
 
 /** A link factory's links with every frame seen in both directions, and a way into the stream the platform hears. */
@@ -423,14 +457,36 @@ export function eventsOf<T extends MatchEvent['t']>(events: readonly MatchEvent[
   return events.filter((e): e is Extract<MatchEvent, { t: T }> => e.t === t);
 }
 
-/** Lets queued link deliveries and due network messages land, advancing fake time by `ms`. */
+/**
+ * Lets queued link deliveries and due network messages land, advancing fake time by `ms`, then every frame still in
+ * flight on a task-per-frame link, and whatever each sets off, without moving time further.
+ */
 export async function settle(ms = 0): Promise<void> {
   await vi.advanceTimersByTimeAsync(ms);
+  await drain();
 }
 
-/** One animation frame `ms` after the previous one, then everything it set off locally. */
+/**
+ * Runs the hops left, oldest first, each followed by its microtasks and the timers due now, until none is left. A hop
+ * armed under an earlier test's fake clock went with that clock and is dropped.
+ */
+async function drain(): Promise<void> {
+  for (let n = 0; ; n++) {
+    const [h] = hops;
+    if (!h) return;
+    if (n === HOP_LIMIT) throw new Error(`settle: frames still in flight after ${HOP_LIMIT} hops`);
+    hops.delete(h);
+    if (h.clock !== setTimeout) continue;
+    h.cancel();
+    h.run();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+}
+
+/** One animation frame `ms` after the previous one, once what the step set off on the links landed, then everything the frame set off locally. */
 export async function step(rig: Rig, ms: number): Promise<void> {
   await vi.advanceTimersByTimeAsync(ms);
+  await drain();
   rig.frames.fire(performance.now());
-  await vi.advanceTimersByTimeAsync(0);
+  await settle();
 }

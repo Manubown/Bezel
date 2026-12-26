@@ -38,11 +38,13 @@ pnpm vitest run games/<slug>
 
 ### Changing the SDK
 
-Anything a Game can see is a contract: `packages/sdk/src/{types,game,wire}.ts`. A change there updates, in the same PR: `docs/sdk-design.md` (the contract), `docs/guide/api.md` (every export, signature copied from the source), the test harness if the surface grew, and the template if a new Game should use it. Frames crossing the `Link` stay JSON (`JsonValue`) and versioned (`WIRE_VERSION`): the same bytes cross WebRTC and, in M3, an iframe boundary.
+Anything a Game can see is a contract: `packages/sdk/src/{types,game,wire}.ts`. A change there updates, in the same PR: `docs/sdk-design.md` (the contract), `docs/guide/api.md` (every export, signature copied from the source), the test harness if the surface grew, and the template if a new Game should use it. Frames crossing the `Link` stay JSON (`JsonValue`) and versioned (`WIRE_VERSION`): the same bytes cross WebRTC and, in M3, an iframe boundary. The `Link`'s contract is written on its type in `wire.ts`; a new link adapter passes `checkLink` (`@mgc/sdk/test`), and the e2e suites run on every adapter in `ADAPTERS` (`packages/sdk/test/harness.ts`).
 
 ### Changing the lobby or HUD
 
-`apps/pwa/src/lobby.ts` owns every rule about who may start what; its refusal messages are quoted verbatim in `docs/guide/troubleshooting.md` §Starting, so a changed message changes the guide. `apps/pwa/test/lobby.test.ts` covers the rules.
+`apps/pwa/src/lobby.ts` owns every rule about who may start what and answers with data (a `Refusal`); the sentence players read for each refusal is `refusalWords` in `apps/pwa/src/words.ts`, quoted verbatim in `docs/guide/troubleshooting.md` §Starting, so a changed sentence changes the guide. `apps/pwa/test/lobby.test.ts` covers the rules, `apps/pwa/test/words.test.ts` the sentences.
+
+What a phone shows is one description, `describeScreen` in `apps/pwa/src/screen.ts` and its slices in `apps/pwa/src/screen/`, tested in `apps/pwa/test/screen*.test.ts` (the moments are built with `apps/pwa/test/moment.ts`); the files under `apps/pwa/src/hud/` only draw it and report what the person did.
 
 ## Docs
 

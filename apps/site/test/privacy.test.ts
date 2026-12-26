@@ -5,8 +5,8 @@ import { KEPT } from '../src/kept';
 
 /** The app's source (`apps/pwa/src`). */
 const app = fileURLToPath(new URL('../../pwa/src/', import.meta.url));
-/** A module keeps something on the phone when it writes the browser's storage. */
-const WRITES_STORAGE = /\b(?:localStorage|sessionStorage)\.setItem\(|\bindexedDB\.open\(/;
+/** A module keeps something on the phone when it writes the browser's storage: by name, or through a parameter that defaults to it (`kept = localStorage`). */
+const WRITES_STORAGE = /\b(?:localStorage|sessionStorage)\.setItem\(|=\s*(?:localStorage|sessionStorage)\s*[,)]|\bindexedDB\.open\(/;
 
 /** The app's modules, as paths below `apps/pwa/src`, that keep something on the phone. */
 function keepingModules(): string[] {

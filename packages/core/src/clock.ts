@@ -140,7 +140,7 @@ export class ClockSync {
   private seq = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private unsubscribe: (() => void) | undefined;
-  private readonly listeners = new Set<(state: ClockState) => void>();
+  private readonly listeners = new Set<(state: ClockState, sample: ClockSample & { readonly q: number }) => void>();
   private readonly burst: number;
   private readonly burstIntervalMs: number;
   private readonly periodicMs: number;
@@ -156,7 +156,8 @@ export class ClockSync {
     this.periodicMs = opts.periodicMs ?? 1000;
   }
 
-  onUpdate(handler: (state: ClockState) => void): () => void {
+  /** After each reply: the estimator's state, and the sample that reply gave (`q` the request's sequence number). */
+  onUpdate(handler: (state: ClockState, sample: ClockSample & { readonly q: number }) => void): () => void {
     this.listeners.add(handler);
     return () => this.listeners.delete(handler);
   }
@@ -166,10 +167,10 @@ export class ClockSync {
     this.unsubscribe = this.transport.onMessage(CLOCK_CHANNEL, (data, from) => {
       if (from !== this.hostId || !isReply(data)) return;
       const t3 = this.clock.localNow();
-      this.estimator.add(data.t0, data.t1, data.t2, t3);
+      const sample = { q: data.q, ...this.estimator.add(data.t0, data.t1, data.t2, t3) };
       const state = this.estimator.state();
       this.clock.offset = state.offset;
-      this.listeners.forEach((h) => h(state));
+      this.listeners.forEach((h) => h(state, sample));
     });
     let sent = 0;
     const tick = () => {

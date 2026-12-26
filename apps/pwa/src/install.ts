@@ -3,32 +3,18 @@ import brand from '../../../brand.json';
 /**
  * Where the page runs, as far as installing it goes: Android (its browser's own install, `beforeinstallprompt`), iOS
  * (Safari and the other browsers built on it: Share, Add to Home Screen), Chrome on iOS (its Share button sits beside
- * the address bar), anything else (a computer: no offer).
+ * the address bar), anything else (a computer: no offer). The Device profile tells it (`DeviceProfile.platform`,
+ * `profile.ts`).
  */
 export type Platform = 'android' | 'ios' | 'ios-chrome' | 'other';
 
-/** The platform by the user agent; `maxTouchPoints` tells an iPad, whose Safari presents itself as a Mac, from a Mac. */
-export function platformOf(ua: string, maxTouchPoints: number): Platform {
-  if (/Android/.test(ua)) return 'android';
-  if (!/iPhone|iPad|iPod/.test(ua) && !(/Macintosh/.test(ua) && maxTouchPoints > 1)) return 'other';
-  return /\bCriOS\//.test(ua) ? 'ios-chrome' : 'ios';
-}
-
 /**
  * The media query a page opened as the installed app matches: the display modes an installed app opens in (the
- * manifest asks for fullscreen, a browser may give less). The one test of "installed": the install offer
- * (`runsInstalled`), the session log's `device` line (`main.ts`) and the site's forward of an installed icon to the app
+ * manifest asks for fullscreen, a browser may give less). The one test of "installed": the Device profile
+ * (`DeviceProfile.installed`, `profile.ts`) and the site's forward of an installed icon to the app
  * (`apps/site/src/pages/index.astro`, given it at build time).
  */
 export const INSTALLED_QUERY = '(display-mode: fullscreen), (display-mode: standalone), (display-mode: minimal-ui)';
-
-/**
- * Whether the page runs as the installed app: its display mode (`INSTALLED_QUERY`, as `matches` (`matchMedia`)
- * answers it), or on an iPhone the older `navigator.standalone`.
- */
-export function runsInstalled(matches: (query: string) => boolean, standalone: boolean | undefined): boolean {
-  return standalone === true || matches(INSTALLED_QUERY);
-}
 
 /**
  * Other apps' browsers, by what their user agent carries, in the order they are checked: an app's own marker before
@@ -72,9 +58,9 @@ const HOW: Record<Platform, Pick<Pitch, 'button' | 'steps'> | undefined> = {
 /** What the offer depends on (spec D13). */
 export interface Situation {
   platform: Platform;
-  /** The page runs as the installed app (`runsInstalled`). */
+  /** The page runs as the installed app (`DeviceProfile.installed`). */
   installed: boolean;
-  /** The page is inside another app's browser (`inAppBrowser`). */
+  /** The page is inside another app's browser (`DeviceProfile.inApp` names it). */
   inApp: boolean;
   /** Matches this Device has finished: closed by their Game, with a result. */
   finished: number;

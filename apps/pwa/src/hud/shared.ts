@@ -1,7 +1,6 @@
 import { playerColour } from '@mgc/sdk';
-import type { LastMatch } from '../hud';
+import type { LastMatch } from '../play';
 import { describeClose, describeResult, type Notice } from '../result';
-import type { SoundSetting } from '../sound';
 
 /**
  * The last Match in words: its result, or why it closed without one (the runtime's words in Maker mode, `maker`);
@@ -19,15 +18,6 @@ export function inColour(position: number | undefined): string {
   return position === undefined || position < 0 ? '' : ` style="color: ${playerColour(position)}"`;
 }
 
-function ms(n: number | undefined): string {
-  return n === undefined || !Number.isFinite(n) ? '—' : `${n.toFixed(1)} ms`;
-}
-
-/** `rtt · Δoffset`; the offset is raw host−local time, so watch its stability, not its value. */
-export function syncStats(c: { rtt?: number; offset?: number } | undefined): string {
-  return c ? `${ms(c.rtt)} · Δ${ms(c.offset)}` : '—';
-}
-
 /** A status dot: `ok` in, `wait` on its way (neutral), `warn` a weak or lost connection (the warning colour), `off` not there. */
 export function statusDot(state: 'ok' | 'wait' | 'warn' | 'off'): string {
   return `<svg class="dot dot-${state}" width="8" height="8" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4"/></svg>`;
@@ -36,23 +26,25 @@ export function statusDot(state: 'ok' | 'wait' | 'warn' | 'off'): string {
 /**
  * The sound switch, one on the Host's sheet and one on a Peer's strip (spec outside-view D12): a chip,
  * pressed while this phone plays sound, a speaker with its waves or crossed out, and the word Sound (on the strip the
- * speaker alone, `index.html`, so the status line beside it has the room). A tap switches this Device's setting.
+ * speaker alone, `index.html`, so the status line beside it has the room). `show` draws it on or off; a tap asks for
+ * the other (`onTap`).
  */
-export function soundSwitch(sound: SoundSetting): HTMLButtonElement {
+export function soundSwitch(onTap: (next: boolean) => void): { button: HTMLButtonElement; show(on: boolean): void } {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'chip sound';
   button.setAttribute('aria-label', 'Sound');
+  let shown: boolean | undefined;
   const show = (on: boolean): void => {
+    if (on === shown) return;
+    shown = on;
     button.setAttribute('aria-pressed', String(on));
     button.innerHTML =
       `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z" fill="currentColor"/>` +
       `<path d="${on ? 'M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11' : 'M16 9.5l5 5M21 9.5l-5 5'}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span class="chip-label">Sound</span>`;
   };
-  show(sound.on);
-  button.addEventListener('click', () => sound.set(!sound.on));
-  sound.onChange(show);
-  return button;
+  button.addEventListener('click', () => onTap(!shown));
+  return { button, show };
 }
 
 /** Names and ids come off the network: never markup. */

@@ -1,5 +1,4 @@
-import type { HudOptions } from '../hud';
-import type { Pitch } from '../install';
+import type { Banner, Pitch } from '../install';
 import type { Installer } from '../installer';
 import { esc } from './shared';
 
@@ -30,19 +29,18 @@ export function wireOffer(el: HTMLElement, install: Pick<Installer, 'prompt'>): 
 }
 
 /**
- * Inside another app's browser, at once on every phone: open the page in Safari or Chrome (`installOffer`'s banner).
+ * Inside another app's browser, at once on every phone: open the page in Safari or Chrome (`describeBanner`).
  * It heads the HUD's root: on the first phone above the sheet's bar, folded or open; on the others under the strip's
- * lines (index.html `.strip .inapp`). Not while a Match runs. Returns its render.
+ * lines (index.html `.strip .inapp`). Returns its draw: the banner, or undefined to hide it.
  */
-export function inAppBanner(root: HTMLElement, o: Pick<HudOptions, 'install' | 'play'>): () => void {
+export function inAppBanner(root: HTMLElement): (banner: Banner | undefined) => void {
   const el = document.createElement('p');
   el.className = 'inapp';
   el.setAttribute('role', 'status');
   el.hidden = true;
   root.prepend(el);
-  return () => {
-    const banner = o.install.offer().banner;
-    el.hidden = !banner || o.play.running;
+  return (banner) => {
+    el.hidden = !banner;
     if (banner && !el.hasChildNodes()) el.innerHTML = `<b>${esc(banner.headline)}</b> ${esc(banner.detail)}`;
   };
 }

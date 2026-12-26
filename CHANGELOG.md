@@ -4,6 +4,23 @@ What changed for the people at the table, newest first, in the format of [Keep a
 
 The app for everyone ([`play/`](https://manubown.github.io/Bezel/play/)) is the build the `stable` tag points at; the makers move the tag after a good run on phones. Everything above the `stable` entry is in the latest build ([`next/`](https://manubown.github.io/Bezel/next/)) once it is on `master`, and reaches `play/` when the tag moves.
 
+## Phones that sleep (2026-12-19)
+
+### Added
+
+- A phone that cannot keep its own screen on says so. On the first phone the advice line reads "This phone cannot keep its own screen on. Touch it now and then, or the game pauses."; another phone's strip reads "this phone cannot keep its screen on: touch it now and then" while it waits for a game.
+
+### Changed
+
+- A phone whose screen locks, or whose page goes to the background, is asleep, not lost: the first phone's sheet reads "asleep" beside it, and the pause card says "Phone 2 is asleep · the game goes on when it is awake again". When it wakes it comes back to the table by itself, and the table does not take its sleep for a bad connection: it counts neither toward going through the Relay nor toward the first phone's advice.
+- When the first phone itself sleeps, the game pauses on every phone instead of freezing, and goes on once the first phone is awake again.
+- A refused Start's line stays on the first phone's sheet for as long as it is still true.
+- Nothing else changed in how the games play.
+
+### Not tried on phones yet
+
+- This round has not run on real phones yet: whether an iPhone gets out the word that it is falling asleep before its page stops is still to be seen.
+
 ## This round: what a stranger meets (2026-11-12 to 2026-11-13)
 
 ### Added

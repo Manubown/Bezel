@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryHub, hostSession, joinSession, type DeviceId, type DeviceInfo } from '@mgc/core';
+import { TEMPLATE_IDS } from '@mgc/layout';
 import type { Manifest } from '@mgc/sdk';
 import { openLobby, sessionLobbyStore, type Lobby, type LobbyStore } from '../src/lobby';
 
@@ -20,17 +21,23 @@ const DUEL: Manifest = {
   view: './duel.js',
 };
 
-/** Host `d0` and the given Peers, each with its lobby, over one hub; everyone synced. `store`: the Host's. */
-function table(peers: DeviceId[], store?: LobbyStore) {
+/** The Quiz the Host page picks before its reload (`decide`): a Player per Controller phone, bots allowed. */
+const QUIZ_BOTS: Manifest = { ...DUEL, id: 'test.quiz', name: 'Quiz', tiles: { min: 1, max: 4 }, controllers: { min: 1, max: 4 }, players: { min: 1, max: 4 }, bots: true, seats: 'controllers' };
+
+/** `openLobby`'s options. */
+type Options = NonNullable<Parameters<typeof openLobby>[3]>;
+
+/** Host `d0` and the given Peers, each with its lobby, over one hub; everyone synced. `options`: the Host's; by default it offers Duel alone. */
+function table(peers: DeviceId[], options: Options = { games: [DUEL] }) {
   const hub = new MemoryHub(() => 5);
   const lobbies = new Map<DeviceId, Lobby>();
   /** `connection`: a Device back after a drop comes under a new one. */
-  const join = (deviceId: DeviceId, open = joinSession, connection = `peer-of-${deviceId}`, saveTo?: LobbyStore): Lobby => {
-    const lobby = openLobby(open(hub.connect(connection), info(deviceId)), PX_PER_MM, seat(deviceId), saveTo);
+  const join = (deviceId: DeviceId, open = joinSession, connection = `peer-of-${deviceId}`, opened?: Options): Lobby => {
+    const lobby = openLobby(open(hub.connect(connection), info(deviceId)), PX_PER_MM, seat(deviceId), opened);
     lobbies.set(deviceId, lobby);
     return lobby;
   };
-  const host = join('d0', hostSession, 'peer-of-d0', store);
+  const host = join('d0', hostSession, 'peer-of-d0', options);
   for (const id of peers) join(id);
   vi.advanceTimersByTime(3000);
   return { hub, host, lobby: (id: DeviceId) => lobbies.get(id)!, join };
@@ -48,8 +55,8 @@ function tabStorage(): Map<string, string> {
  * d2 a Controller, Quiz (a Player per Controller phone), a bot in slot 0. Then the page is gone.
  */
 function decide(store: LobbyStore): void {
-  const { hub, host } = table(['d1', 'd2', 'd3'], store);
-  host.setGame({ ...DUEL, id: 'test.quiz', name: 'Quiz', tiles: { min: 1, max: 4 }, controllers: { min: 1, max: 4 }, players: { min: 1, max: 4 }, bots: true, seats: 'controllers' });
+  const { hub, host } = table(['d1', 'd2', 'd3'], { store });
+  host.setGame(QUIZ_BOTS);
   host.setTemplate('grid');
   host.setRole('d2', 'controller');
   host.setOrder(['d3', 'd0', 'd1']);
@@ -61,6 +68,15 @@ function decide(store: LobbyStore): void {
 /** The Tile order a lobby shows. */
 const order = (lobby: Lobby) => lobby.layout?.devices.map((d) => d.id);
 
+/** What a refused Start leaves as it was: the picked Game, the template, the roles of `devices`, the Players and the Match. */
+const decisions = (lobby: Lobby, devices: DeviceId[]) => ({
+  picked: lobby.picked,
+  template: lobby.layout?.template,
+  roles: devices.map((id) => lobby.roleOf(id)),
+  players: lobby.players,
+  match: lobby.match,
+});
+
 describe('Lobby over a Session on MemoryHub', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => {
@@ -68,20 +84,62 @@ describe('Lobby over a Session on MemoryHub', () => {
     vi.unstubAllGlobals();
   });
 
-  it('refuses, with the reason, to start a Game the present Devices cannot satisfy', () => {
-    const { host, lobby, join } = table(['d1']);
+  it('refuses, with the reason, to start a Game the present Devices cannot satisfy; a refused Start changes nothing', () => {
+    const { host, lobby, join } = table(['d1'], { games: [] });
     expect(host.layout?.devices.map((d) => d.id)).toEqual(['d0', 'd1']);
+    // Nothing is picked while the Host offers no Game.
+    expect([host.picked, host.refusal, host.start()]).toEqual([undefined, { why: 'no-game' }, undefined]);
 
-    expect(() => host.start({ ...DUEL, tiles: { min: 3, max: 4 } })).toThrow('Duel needs 3–4 phones on the table; there are 2');
-    expect(() => host.start({ ...DUEL, minTileMm: { w: 70, h: 100 } })).toThrow('Phone 1’s screen is 65 × 140 mm; Duel needs screens of at least 70 × 100 mm');
+    host.setGame({ ...DUEL, tiles: { min: 3, max: 4 } });
+    expect(host.refusal).toEqual({ why: 'count', game: 'Duel', of: 'tiles', need: { min: 3, max: 4 }, have: 2 });
+    host.setGame({ ...DUEL, minTileMm: { w: 70, h: 100 } });
+    expect(host.refusal).toEqual({ why: 'small', game: 'Duel', phone: 1, mm: { w: 65, h: 140 }, min: { w: 70, h: 100 } });
+    const small = decisions(host, ['d0', 'd1']);
+    expect(host.start()).toBeUndefined();
+    expect(decisions(host, ['d0', 'd1'])).toStrictEqual(small);
     // A third phone that has not finished syncing cannot be put in a Match yet.
     join('d2');
     vi.advanceTimersByTime(50);
-    expect(() => host.start(DUEL)).toThrow('Phone 3 is still joining');
+    host.setGame(DUEL);
+    expect(host.refusal).toEqual({ why: 'joining', phone: 3, name: 'phone d2' });
+    const joining = decisions(host, ['d0', 'd1', 'd2']);
+    expect(host.start()).toBeUndefined();
+    expect(decisions(host, ['d0', 'd1', 'd2'])).toStrictEqual(joining);
+    expect(host.picked).toBe(DUEL);
 
     vi.advanceTimersByTime(100);
     expect(host.match).toBeUndefined();
     expect(lobby('d1').match).toBeUndefined();
+  });
+
+  it('says why Start would be refused before it is tried, and stops by itself once a second phone is ready', () => {
+    const { host, join } = table([]);
+    expect(host.refusal).toEqual({ why: 'count', game: 'Duel', of: 'tiles', need: { min: 2, max: 4 }, have: 1 });
+    join('d1');
+    vi.advanceTimersByTime(50);
+    expect(host.refusal).toEqual({ why: 'joining', phone: 2, name: 'phone d1' });
+    vi.advanceTimersByTime(3000);
+    expect(host.refusal).toBeUndefined();
+    expect(host.start()?.players.map((p) => p.deviceId)).toEqual(['d0', 'd1']);
+  });
+
+  it('a Host lobby picks its first Game itself: the one this phone picked last if it offers it, else the first featured one; a Peer picks none', () => {
+    const PONG: Manifest = { ...DUEL, id: 'mgc.pong', name: 'Pong' };
+    const HOCKEY: Manifest = { ...DUEL, id: 'mgc.air-hockey', name: 'Air Hockey', templates: ['column'], controllers: { min: 0, max: 2 } };
+    const games = [DUEL, HOCKEY, PONG];
+    const { host, lobby } = table(['d1'], { games, remembered: HOCKEY.id });
+    const peer = lobby('d1');
+    vi.advanceTimersByTime(100);
+    // Picked as `setGame` picks: the phones lie in the first template it names.
+    expect([host.picked, host.templates, host.takesControllers, host.layout?.template, peer.layout?.template]).toEqual([HOCKEY, ['column'], true, 'column', 'column']);
+    expect([peer.picked, peer.templates, peer.takesControllers, peer.refusal]).toEqual([undefined, TEMPLATE_IDS, true, { why: 'peer' }]);
+
+    expect(table([], { games, remembered: 'test.gone' }).host.picked).toBe(PONG);
+    const pong = table([], { games }).host;
+    expect([pong.picked, pong.templates, pong.takesControllers]).toEqual([PONG, TEMPLATE_IDS, false]);
+    // Until a Game is picked, every template and any phone as a Controller.
+    const none = table([], {}).host;
+    expect([none.picked, none.templates, none.takesControllers]).toEqual([undefined, TEMPLATE_IDS, true]);
   });
 
   it('freezes one Match for every Device; setters after start and Devices joining after it change nothing', () => {
@@ -92,7 +150,7 @@ describe('Lobby over a Session on MemoryHub', () => {
     expect(host.seatOf(seat('d2'))).toBe('d2');
     host.setPlayers(host.players.map((p, i) => ({ ...p, name: ['Ann', 'Bo'][i]! })));
 
-    const match = host.start(DUEL);
+    const match = host.start()!;
     expect(host.match).toBe(match);
     expect(match.players).toStrictEqual([
       { playerId: seat('d0'), name: 'Ann', deviceId: 'd0' },
@@ -108,7 +166,8 @@ describe('Lobby over a Session on MemoryHub', () => {
     expect(match.bounds).toEqual({ x: 0, y: 0, w: 203, h: 140 });
     expect(match.tickHz).toBe(60);
     expect(Object.isFrozen(match) && Object.isFrozen(match.devices[0]!.tile) && Object.isFrozen(match.players)).toBe(true);
-    expect(() => host.start(DUEL)).toThrow('A game is already running');
+    expect([host.refusal, host.start()]).toEqual([{ why: 'running' }, undefined]);
+    expect(host.match).toBe(match);
 
     vi.advanceTimersByTime(100);
     const received = peer.match;
@@ -134,14 +193,14 @@ describe('Lobby over a Session on MemoryHub', () => {
   it('close ends the Match on every Device and opens the lobby to changes again', () => {
     const { host, lobby } = table(['d1']);
     const peer = lobby('d1');
-    host.start(DUEL);
+    host.start();
     vi.advanceTimersByTime(100);
     expect(peer.match).toBeDefined();
 
     peer.close(); // a Peer cannot
     vi.advanceTimersByTime(100);
     expect(host.match).toBeDefined();
-    expect(() => peer.start(DUEL)).toThrow('Only the first phone starts a game');
+    expect([peer.refusal, peer.start()]).toEqual([{ why: 'peer' }, undefined]);
 
     host.close();
     host.setTemplate('column');
@@ -149,7 +208,7 @@ describe('Lobby over a Session on MemoryHub', () => {
     expect(host.match).toBeUndefined();
     expect(peer.match).toBeUndefined();
     expect(peer.layout?.template).toBe('column');
-    expect(host.start(DUEL).matchId).not.toBe(undefined);
+    expect(host.start()?.matchId).not.toBe(undefined);
   });
 
   it('picking a Game lays the phones in the first template its Manifest names, on every Device, and offers only those it names', () => {
@@ -163,6 +222,7 @@ describe('Lobby over a Session on MemoryHub', () => {
 
     host.setGame(HOCKEY);
     expect(templates()).toEqual(['column', 'column']);
+    expect(host.templates).toEqual(['column', 'row']);
     host.setTemplate('grid'); // Hockey does not name it
     expect(templates()).toEqual(['column', 'column']);
     host.setTemplate('row');
@@ -173,17 +233,20 @@ describe('Lobby over a Session on MemoryHub', () => {
     // A Game that names none can be played in any, the first by default.
     host.setGame(DUEL);
     expect(templates()).toEqual(['row', 'row']);
+    expect(host.templates).toEqual(TEMPLATE_IDS);
     host.setTemplate('grid');
     expect(templates()).toEqual(['grid', 'grid']);
     host.setGame({ ...DUEL, id: 'test.pong', name: 'Pong', templates: ['row'] });
     expect(templates()).toEqual(['row', 'row']);
   });
 
-  it('is never refused for the template: a Game starts in the first it names when the phones lay in another', () => {
+  it('is never refused for the template: picking a Game lays the phones in the first it names when they lay in another', () => {
     const { host, lobby } = table(['d1']);
     host.setTemplate('grid');
-    const match = host.start({ ...DUEL, templates: ['column'] });
-    expect([host.picked, host.layout?.template]).toEqual(['test.duel', 'column']);
+    host.setGame({ ...DUEL, templates: ['column'] });
+    expect(host.refusal).toBeUndefined();
+    const match = host.start()!;
+    expect([host.picked?.id, host.layout?.template]).toEqual(['test.duel', 'column']);
     // End to end: the second phone 4 mm below the first.
     expect(match.tiles.map((t) => [t.deviceId, t.x, t.y])).toEqual([
       ['d0', 0, 0],
@@ -197,15 +260,16 @@ describe('Lobby over a Session on MemoryHub', () => {
     const { hub, host, lobby, join } = table(['d1', 'd2']);
     const peer = lobby('d1');
     const BOTS: Manifest = { ...DUEL, id: 'test.bots', bots: true };
-    expect(() => host.startAgain()).toThrow('No game to play again');
-    expect(() => peer.startAgain()).toThrow('Only the first phone starts a game');
+    expect([host.againRefusal, host.startAgain()]).toEqual([{ why: 'nothing-to-repeat' }, undefined]);
+    expect([peer.againRefusal, peer.startAgain()]).toEqual([{ why: 'peer' }, undefined]);
     host.setGame(BOTS);
     host.setTemplate('column');
     host.setBot(1, true);
     host.setPlayers(host.players.map((p, i) => ({ ...p, name: ['Ann', 'Robo'][i]! })));
-    const first = host.start(BOTS);
+    const first = host.start()!;
     expect(host.layout?.template).toBe('column');
-    expect(() => host.startAgain()).toThrow('A game is already running');
+    expect([host.againRefusal, host.startAgain()]).toEqual([{ why: 'running' }, undefined]);
+    expect(host.match).toBe(first);
     // d2 drops during the Match and is back before it ends: the lobby built its Layout and Players afresh meanwhile.
     hub.disconnect('peer-of-d2');
     vi.advanceTimersByTime(100);
@@ -214,7 +278,8 @@ describe('Lobby over a Session on MemoryHub', () => {
     host.close();
     vi.advanceTimersByTime(100);
 
-    const second = host.startAgain();
+    expect(host.againRefusal).toBeUndefined();
+    const second = host.startAgain()!;
     const { matchId, seed, ...rest } = second;
     const { matchId: firstId, seed: firstSeed, ...firstRest } = first;
     expect(matchId).not.toBe(firstId);
@@ -224,40 +289,47 @@ describe('Lobby over a Session on MemoryHub', () => {
       ['Robo', 'bot'],
     ]);
     expect(host.match).toBe(second);
-    expect(host.game).toBe('test.bots');
+    expect([host.game, host.picked]).toEqual(['test.bots', BOTS]);
     vi.advanceTimersByTime(100);
     expect(peer.match).toEqual(second);
     expect(peer.game).toBe('test.bots');
   });
 
-  it('refuses Play again, in words, while a phone of the last Match is not at the table, or once the table changed since', () => {
+  it('refuses Play again, in words, while a phone of the last Match is not at the table or not ready, or once the table changed since', () => {
     const { hub, host, lobby, join } = table(['d1', 'd2']);
-    host.start(DUEL);
+    host.start();
     host.close();
     hub.disconnect('peer-of-d1');
     vi.advanceTimersByTime(100);
-    expect(() => host.startAgain()).toThrow('Phone 2 is no longer at the table');
+    expect(host.againRefusal).toEqual({ why: 'left', phone: 2, name: 'phone d1' });
+    expect(host.startAgain()).toBeUndefined();
     expect(host.match).toBeUndefined();
+    // Back, the same table: what Start says about the last Match's Game, here that the phone is still joining.
     join('d1', joinSession, 'peer-of-d1-again');
+    vi.advanceTimersByTime(50);
+    expect(host.againRefusal).toEqual({ why: 'joining', phone: 2, name: 'phone d1' });
     vi.advanceTimersByTime(3000);
 
     // A phone that joined after it would change the Layout: it is placed from the sheet.
     join('d3');
     vi.advanceTimersByTime(3000);
-    expect(() => host.startAgain()).toThrow('Phone 4 joined the table after the last game');
+    expect(host.againRefusal).toEqual({ why: 'arrived', phone: 4, name: 'phone d3' });
+    expect(host.startAgain()).toBeUndefined();
     hub.disconnect('peer-of-d3');
     vi.advanceTimersByTime(100);
-    expect(host.startAgain().players).toEqual(host.players);
+    expect(host.startAgain()?.players).toEqual(host.players);
     host.close();
 
     // The Host changed the template since: that is Start, not Play again.
     host.setTemplate('column');
-    expect(() => host.startAgain()).toThrow('The table changed since the last game');
+    expect(host.againRefusal).toEqual({ why: 'table-changed' });
+    expect(host.startAgain()).toBeUndefined();
+    expect(host.layout?.template).toBe('column');
     expect(lobby('d2').match).toBeUndefined();
   });
 
   it('takes a Device marked Controller out of the Layout and the Match’s Tiles, keeps it in the Match’s Devices with that role, and counts it as a Controller', () => {
-    const { host, lobby } = table(['d1', 'd2']);
+    const { host, lobby } = table(['d1', 'd2'], { games: [] });
     const peer = lobby('d2');
     host.setRole('d2', 'controller');
     host.setRole('d9', 'controller'); // not in the roster: ignored
@@ -268,8 +340,12 @@ describe('Lobby over a Session on MemoryHub', () => {
     // The default Players sit at the outer Tiles, which are now d0 and d1.
     expect(host.players.map((p) => p.playerId)).toEqual([seat('d0'), seat('d1')]);
 
-    expect(() => host.start({ ...DUEL, controllers: { min: 2, max: 2 } })).toThrow('Duel needs 2 phones in hand; there is 1');
-    const match = host.start({ ...DUEL, id: 'test.pass', controllers: { min: 1, max: 1 } });
+    host.setGame({ ...DUEL, controllers: { min: 2, max: 2 } });
+    expect(host.refusal).toEqual({ why: 'count', game: 'Duel', of: 'controllers', need: { min: 2, max: 2 }, have: 1 });
+    expect(host.start()).toBeUndefined();
+    expect(host.roleOf('d2')).toBe('controller');
+    host.setGame({ ...DUEL, id: 'test.pass', controllers: { min: 1, max: 1 } });
+    const match = host.start()!;
     expect(match.tiles.map((t) => t.deviceId)).toEqual(['d0', 'd1']);
     expect(match.devices.map((d) => [d.deviceId, d.role])).toEqual([
       ['d0', 'tile'],
@@ -300,14 +376,14 @@ describe('Lobby over a Session on MemoryHub', () => {
     host.setGame(PASS);
     host.setRole('d2', 'controller');
     vi.advanceTimersByTime(100);
-    expect([order(host), peer.roleOf('d2')]).toEqual([['d0', 'd1'], 'controller']);
+    expect([order(host), peer.roleOf('d2'), host.takesControllers]).toEqual([['d0', 'd1'], 'controller', true]);
 
     host.setGame(DUEL);
     vi.advanceTimersByTime(100);
-    expect([order(host), order(peer), host.roleOf('d2'), peer.roleOf('d2')]).toEqual([['d0', 'd1', 'd2'], ['d0', 'd1', 'd2'], 'tile', 'tile']);
+    expect([order(host), order(peer), host.roleOf('d2'), peer.roleOf('d2'), host.takesControllers]).toEqual([['d0', 'd1', 'd2'], ['d0', 'd1', 'd2'], 'tile', 'tile', false]);
     host.setRole('d1', 'controller');
     expect(host.roleOf('d1')).toBe('tile');
-    expect(host.start(DUEL).tiles.map((t) => t.deviceId)).toEqual(['d0', 'd1', 'd2']);
+    expect(host.start()?.tiles.map((t) => t.deviceId)).toEqual(['d0', 'd1', 'd2']);
   });
 
   it('seats: controllers — a Player per Controller phone, named in the HUD, none from the Tiles; Peers see the same; the Match refuses without Controllers', () => {
@@ -318,8 +394,8 @@ describe('Lobby over a Session on MemoryHub', () => {
     vi.advanceTimersByTime(100);
     expect([host.seats, peer.seats]).toEqual(['controllers', 'controllers']);
     // Nobody is a Controller yet: no Players, and Start says so.
-    expect(host.players).toEqual([]);
-    expect(() => host.start(QUIZ)).toThrow('Quiz needs 1 phone on the table; there are 4');
+    expect([host.players, host.lineup]).toEqual([[], []]);
+    expect(host.refusal).toEqual({ why: 'count', game: 'Quiz', of: 'tiles', need: { min: 1, max: 1 }, have: 4 });
     host.setRole('d1', 'controller');
     host.setRole('d2', 'controller');
     host.setRole('d3', 'controller');
@@ -334,7 +410,14 @@ describe('Lobby over a Session on MemoryHub', () => {
     host.setPlayers(host.players.map((p) => (p.deviceId === 'd2' ? { ...p, name: 'Bo' } : p)));
     vi.advanceTimersByTime(100);
     expect(host.players.map((p) => p.name)).toEqual(['Player 1', 'Bo', 'Player 3']);
-    const match = host.start(QUIZ);
+    // The Players list: a row per Player, each at a Controller.
+    const rows = [
+      { n: 1, player: host.players[0], at: { kind: 'controller' } },
+      { n: 2, player: host.players[1], at: { kind: 'controller' } },
+      { n: 3, player: host.players[2], at: { kind: 'controller' } },
+    ];
+    expect([host.lineup, peer.lineup]).toStrictEqual([rows, rows]);
+    const match = host.start()!;
     expect(match.players).toEqual(host.players);
     expect(match.devices.map((d) => [d.deviceId, d.role])).toEqual([
       ['d0', 'tile'],
@@ -342,6 +425,8 @@ describe('Lobby over a Session on MemoryHub', () => {
       ['d2', 'controller'],
       ['d3', 'controller'],
     ]);
+    // Frozen, the list is the Match's Players, each still at a Controller.
+    expect(host.lineup).toStrictEqual(rows);
     vi.advanceTimersByTime(100);
     expect(peer.match).toEqual(match);
     host.close();
@@ -368,7 +453,7 @@ describe('Lobby over a Session on MemoryHub', () => {
     // Tile order is Player order; the bot comes after every human.
     expect(host.players.map((p) => p.deviceId ?? p.playerId)).toEqual(['d2', 'd0', 'd1', 'bot:0']);
     expect(peer.players).toEqual(host.players);
-    const match = host.start(RACE);
+    const match = host.start()!;
     expect(match.players.map((p) => p.deviceId ?? p.playerId)).toEqual(['d2', 'd0', 'd1', 'bot:0']);
     expect(match.tiles.map((t) => t.deviceId)).toEqual(['d2', 'd0', 'd1']);
     host.close();
@@ -378,8 +463,98 @@ describe('Lobby over a Session on MemoryHub', () => {
     expect(host.players.map((p) => p.deviceId ?? p.playerId)).toEqual(['bot:0', 'd1']);
   });
 
+  it('lists the Players at the ends: a row per slot with a Player; under a Game that takes bots every slot, with its Bot chip; a Peer lists the rows with a Player', () => {
+    const { host, lobby } = table(['d1', 'd2']);
+    const peer = lobby('d1');
+    const first = { playerId: seat('d0'), name: 'Player 1', deviceId: 'd0' };
+    expect(host.lineup).toStrictEqual([
+      { n: 1, player: first, at: { kind: 'phone', phone: 1 } },
+      { n: 2, player: { playerId: seat('d2'), name: 'Player 2', deviceId: 'd2' }, at: { kind: 'phone', phone: 3 } },
+    ]);
+
+    host.setGame({ ...DUEL, id: 'test.bots', bots: true });
+    host.setBot(1, true);
+    vi.advanceTimersByTime(100);
+    const bot = { playerId: 'bot:1', name: 'Bot', bot: true };
+    expect(host.lineup).toStrictEqual([
+      { n: 1, player: first, at: { kind: 'phone', phone: 1 }, bot: { slot: 0, on: false } },
+      { n: 2, player: bot, at: { kind: 'none' }, bot: { slot: 1, on: true } },
+    ]);
+    expect(peer.lineup).toStrictEqual([
+      { n: 1, player: first, at: { kind: 'phone', phone: 1 } },
+      { n: 2, player: bot, at: { kind: 'none' }, bot: { slot: 1, on: true } },
+    ]);
+
+    // One phone: the last slot has none. Only a bot can take it, so it is listed only under a Game that takes bots.
+    expect(table([]).host.lineup).toStrictEqual([{ n: 1, player: first, at: { kind: 'phone', phone: 1 } }]);
+    expect(table([], { games: [{ ...DUEL, bots: true }] }).host.lineup).toStrictEqual([
+      { n: 1, player: first, at: { kind: 'phone', phone: 1 }, bot: { slot: 0, on: false } },
+      { n: 2, player: undefined, at: { kind: 'no-phone' }, bot: { slot: 1, on: false } },
+    ]);
+  });
+
+  it('lists the Players on the Tiles: a row per Player in Tile order, the bots that are on, then a row to add the next bot while the Game takes bots', () => {
+    const { host } = table(['d1', 'd2']);
+    const RACE: Manifest = { ...DUEL, id: 'test.race', name: 'Race', tiles: { min: 1, max: 4 }, players: { min: 1, max: 6 }, bots: true, seats: 'tiles' };
+    host.setGame(RACE);
+    host.move('d2', -2);
+    expect(host.lineup).toStrictEqual([
+      { n: 1, player: { playerId: seat('d2'), name: 'Player 1', deviceId: 'd2' }, at: { kind: 'phone', phone: 1 } },
+      { n: 2, player: { playerId: seat('d0'), name: 'Player 2', deviceId: 'd0' }, at: { kind: 'phone', phone: 2 } },
+      { n: 3, player: { playerId: seat('d1'), name: 'Player 3', deviceId: 'd1' }, at: { kind: 'phone', phone: 3 } },
+      { n: 4, player: undefined, at: { kind: 'add-bot' }, bot: { slot: 0, on: false } },
+    ]);
+
+    host.setBot(0, true);
+    expect(host.lineup.slice(3)).toStrictEqual([
+      { n: 4, player: { playerId: 'bot:0', name: 'Bot', bot: true }, at: { kind: 'none' }, bot: { slot: 0, on: true } },
+      { n: 5, player: undefined, at: { kind: 'add-bot' }, bot: { slot: 1, on: false } },
+    ]);
+    // Both bots on: none left to add.
+    host.setBot(1, true);
+    expect(host.lineup.map((s) => [s.n, s.at.kind, s.bot])).toEqual([
+      [1, 'phone', undefined],
+      [2, 'phone', undefined],
+      [3, 'phone', undefined],
+      [4, 'none', { slot: 0, on: true }],
+      [5, 'none', { slot: 1, on: true }],
+    ]);
+    // A Game on the Tiles that takes no bots offers none to add.
+    host.setBot(0, false);
+    host.setBot(1, false);
+    host.setGame({ ...RACE, id: 'test.relay', bots: false });
+    expect(host.lineup.map((s) => s.at)).toEqual([
+      { kind: 'phone', phone: 1 },
+      { kind: 'phone', phone: 2 },
+      { kind: 'phone', phone: 3 },
+    ]);
+  });
+
+  it('lists the frozen Match’s Players while it runs, a bot as Bot, the same on every Device, whoever joins meanwhile', () => {
+    const { host, lobby, join } = table(['d1', 'd2']);
+    const peer = lobby('d1');
+    host.setGame({ ...DUEL, id: 'test.bots', bots: true });
+    host.setBot(0, true);
+    const match = host.start()!;
+    const frozen = [
+      { n: 1, player: match.players[0], at: { kind: 'bot' } },
+      { n: 2, player: match.players[1], at: { kind: 'phone', phone: 3 } },
+    ];
+    expect(host.lineup).toStrictEqual(frozen);
+    join('d3');
+    vi.advanceTimersByTime(3000);
+    expect([host.lineup, peer.lineup]).toStrictEqual([frozen, frozen]);
+
+    // Open again: the last slot is the Player at the new last Tile.
+    host.close();
+    expect(host.lineup.map((s) => [s.player?.playerId, s.at])).toEqual([
+      ['bot:0', { kind: 'none' }],
+      [seat('d3'), { kind: 'phone', phone: 4 }],
+    ]);
+  });
+
   it('orders the Tiles as the Host says, on the Host and the Peer; a Device that drops and returns keeps its place; Controllers are never in the order', () => {
-    const { hub, host, lobby, join } = table(['d1', 'd2', 'd3']);
+    const { hub, host, lobby, join } = table(['d1', 'd2', 'd3'], { games: [] });
     const peer = lobby('d2');
     const both = () => {
       vi.advanceTimersByTime(100);
@@ -452,12 +627,13 @@ describe('Lobby over a Session on MemoryHub', () => {
     ]);
     expect(host.players[1]).not.toHaveProperty('deviceId');
     expect(host.seatOf('bot:1')).toBeUndefined();
-    expect(host.slots).toStrictEqual([
-      { deviceId: 'd0', player: host.players[0] },
-      { deviceId: 'd2', player: host.players[1] },
+    // The bot's row names no phone: its Bot chip is pressed.
+    expect(host.lineup).toStrictEqual([
+      { n: 1, player: host.players[0], at: { kind: 'phone', phone: 1 } },
+      { n: 2, player: host.players[1], at: { kind: 'none' }, bot: { slot: 1, on: true } },
     ]);
     expect(peer.players).toStrictEqual(host.players);
-    expect(peer.slots).toStrictEqual(host.slots);
+    expect(peer.lineup).toStrictEqual(host.lineup);
 
     // The bot's name is the Host's to give, and stays with the slot's bot.
     host.setPlayers(host.players.map((p) => (p.bot ? { ...p, name: 'Robo' } : p)));
@@ -480,17 +656,22 @@ describe('Lobby over a Session on MemoryHub', () => {
       { playerId: seat('d0'), name: 'Player 1', deviceId: 'd0' },
       { playerId: 'bot:1', name: 'Bot', bot: true },
     ]);
-    expect(solo.slots.map((s) => s.deviceId)).toEqual(['d0', undefined]);
+    expect(solo.lineup.map((s) => [s.n, s.at, s.bot])).toEqual([
+      [1, { kind: 'phone', phone: 1 }, undefined],
+      [2, { kind: 'none' }, { slot: 1, on: true }],
+    ]);
   });
 
   it('refuses a bot to a Game without bots; with bots, the Peer’s Match carries the same seats and bot as the Host’s', () => {
     const { host, lobby } = table(['d1', 'd2']);
     const peer = lobby('d1');
     host.setBot(0, true);
-    expect(() => host.start(DUEL)).toThrow('Duel cannot be played with a bot');
+    expect(host.refusal).toEqual({ why: 'bot', game: 'Duel' });
+    expect(host.start()).toBeUndefined();
     expect(host.match).toBeUndefined();
 
-    const match = host.start({ ...DUEL, bots: true });
+    host.setGame({ ...DUEL, bots: true });
+    const match = host.start()!;
     expect(match.players).toStrictEqual([
       { playerId: 'bot:0', name: 'Bot', bot: true },
       { playerId: seat('d2'), name: 'Player 2', deviceId: 'd2' },
@@ -511,10 +692,10 @@ describe('Lobby over a Session on MemoryHub', () => {
 
     // A bot counts toward the Player range: one Tile needs one to make two Players.
     const solo = table([]).host;
-    const oneTile = { ...DUEL, tiles: { min: 1, max: 4 }, bots: true };
-    expect(() => solo.start(oneTile)).toThrow('Duel needs 2 players; there is 1');
+    solo.setGame({ ...DUEL, tiles: { min: 1, max: 4 }, bots: true });
+    expect(solo.refusal).toEqual({ why: 'count', game: 'Duel', of: 'players', need: { min: 2, max: 2 }, have: 1 });
     solo.setBot(1, true);
-    expect(solo.start(oneTile).players.map((p) => p.playerId)).toEqual([seat('d0'), 'bot:1']);
+    expect(solo.start()?.players.map((p) => p.playerId)).toEqual([seat('d0'), 'bot:1']);
   });
 
   it('a reloaded Host lobby takes back its template, Tile order, roles, Game, seats and bots as the same Devices rebind, whatever their join order', () => {
@@ -523,9 +704,9 @@ describe('Lobby over a Session on MemoryHub', () => {
     const saved = JSON.parse(tab.get('mgc.lobby.ROOM')!);
     expect(saved).toEqual({ template: 'grid', order: ['d3', 'd0', 'd1'], roles: { d2: 'controller' }, game: 'test.quiz', seats: 'controllers', bots: [0] });
 
-    // The new page: a fresh Session, the same tab's store; d1 is back first, then d3, then d2.
-    const { host, lobby, join } = table(['d1'], sessionLobbyStore('ROOM'));
-    expect([host.layout?.template, host.picked, host.seats]).toEqual(['grid', 'test.quiz', 'controllers']);
+    // The new page: a fresh Session, the same tab's store; d1 is back first, then d3, then d2. This Session's pick comes before this phone's last.
+    const { host, lobby, join } = table(['d1'], { store: sessionLobbyStore('ROOM'), games: [DUEL, QUIZ_BOTS], remembered: DUEL.id });
+    expect([host.layout?.template, host.picked, host.seats]).toEqual(['grid', QUIZ_BOTS, 'controllers']);
     expect(order(host)).toEqual(['d0', 'd1']); // no place held open for d3 while it is away
     join('d3');
     vi.advanceTimersByTime(3000);
@@ -546,7 +727,7 @@ describe('Lobby over a Session on MemoryHub', () => {
   it('a Device the saved Tile order does not name joins at the end; a saved one back later still takes its place before it', () => {
     tabStorage();
     decide(sessionLobbyStore('ROOM'));
-    const { host, join } = table(['d1'], sessionLobbyStore('ROOM'));
+    const { host, join } = table(['d1'], { store: sessionLobbyStore('ROOM'), games: [QUIZ_BOTS] });
     join('d4');
     vi.advanceTimersByTime(3000);
     expect(order(host)).toEqual(['d0', 'd1', 'd4']);
@@ -558,7 +739,7 @@ describe('Lobby over a Session on MemoryHub', () => {
   it('an order set by hand replaces the saved one: a saved Device not back yet joins at the end like any other, and the store holds the new order', () => {
     const tab = tabStorage();
     decide(sessionLobbyStore('ROOM'));
-    const { host, join } = table(['d1'], sessionLobbyStore('ROOM'));
+    const { host, join } = table(['d1'], { store: sessionLobbyStore('ROOM'), games: [QUIZ_BOTS] });
     host.move('d1', -1);
     vi.advanceTimersByTime(100);
     expect(order(host)).toEqual(['d1', 'd0']);
@@ -576,7 +757,7 @@ describe('Lobby over a Session on MemoryHub', () => {
     tab.set('mgc.lobby.ROOM', JSON.stringify({ template: 'grid', order: ['d1', 'd0'], roles: {}, game: 'test.quiz', seats: 'controllers', bots: [0] }));
     const before = new Map(tab);
     const { host, join } = table([]);
-    const peer = join('d1', joinSession, 'peer-of-d1', sessionLobbyStore('ROOM'));
+    const peer = join('d1', joinSession, 'peer-of-d1', { store: sessionLobbyStore('ROOM'), games: [QUIZ_BOTS] });
     vi.advanceTimersByTime(3000);
     host.setTemplate('column');
     host.setBot(1, true);

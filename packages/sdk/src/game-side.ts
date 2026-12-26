@@ -6,7 +6,7 @@ import type { Frame, Game, HostContext, HostHandlers, ViewContext, ViewHandlers 
 import { holderRefusal } from './holders';
 import { assertJson } from './json';
 import type { DeviceId, HolderEntry, Input, JsonValue, MatchInfo, PlayerId, RawInput } from './types';
-import { WIRE_VERSION, type Down, type Fault, type Up } from './wire';
+import { WIRE_VERSION, type Bye, type Down, type Fault, type Up } from './wire';
 
 /** The game's end of a link. */
 export interface GamePort {
@@ -20,12 +20,15 @@ export const DRAW_FAULTS_TO_CLOSE = 10;
 type CloseFrame = Extract<Down, { t: 'close' }>;
 type ViewSelf = Extract<Down, { t: 'init'; side: 'view' }>['self'];
 
+const BYE: Bye = { v: 1, t: 'bye' };
+
 /**
  * Runs one side of `game` in this realm, speaking the wire protocol over
- * `port`: `ready` first, nothing before `init`, every handler call guarded so a
- * throw becomes a `fault` frame instead of crossing the seam. Identical code
- * behind every link adapter. The returned teardown disposes the game side if
- * the link goes away without a `close` frame.
+ * `port`: `ready` first, nothing before `init`, `bye` last and only in answer
+ * to `close`, every handler call guarded so a throw becomes a `fault` frame
+ * instead of crossing the seam. Identical code behind every link adapter. The
+ * returned teardown disposes the game side if the link goes away without a
+ * `close` frame.
  */
 export function serveGame(game: Game, side: 'host' | 'view', port: GamePort, root?: HTMLElement, env: Env = REAL_ENV): () => void {
   let runtime: GameSide;
@@ -63,7 +66,7 @@ abstract class GameSide {
     if (started) this.stop(close);
   }
 
-  /** Frames posted while game code runs leave after it returns, in order; none leave after close. */
+  /** Frames posted while game code runs leave after it returns, in order; none leave after close (`bye` goes straight to the port). */
   protected post(f: Up): void {
     if (this.phase === 'closed') return;
     if (this.depth > 0) this.outbox.push(f);
@@ -114,8 +117,11 @@ abstract class GameSide {
       this.clock.receive(f.clock);
       this.start(f);
     } else if (f.t === 'clock') this.clock.receive(f.clock);
-    else if (f.t === 'close') this.shutdown(f);
-    else if (f.t !== 'init') {
+    else if (f.t === 'close') {
+      this.shutdown(f);
+      // Last on this link: `onEnd` and `dispose` ran (what they posted was dropped), so the platform may close it.
+      this.port.post(BYE);
+    } else if (f.t !== 'init') {
       // A resume re-anchors the clock before any handler sees it.
       if (f.t === 'resume') this.clock.receive(f.clock);
       this.frame(f);

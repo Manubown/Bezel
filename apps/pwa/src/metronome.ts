@@ -1,4 +1,6 @@
+import type { PageLife } from '@mgc/core';
 import { look } from './look';
+import type { DeviceProfile, ProfileWatch } from './profile';
 
 export const BEAT_MS = 1000;
 const FLASH_MS = 80;
@@ -13,48 +15,49 @@ export interface Frame {
 
 /**
  * Hi-DPI aware requestAnimationFrame loop; `draw` gets a context reset to CSS px.
- * The canvas is sized to the visual viewport: iOS Safari lays out `position: fixed`
- * against the large viewport, so `height: 100%` would extend under the bottom toolbar.
- * Like the SDK's paint loop, it requests no frames while the page is hidden.
+ * The canvas is sized to the Device profile's viewport, the visual one where the browser has it (`profile.ts`):
+ * iOS Safari lays out `position: fixed` against the large viewport, so `height: 100%` would extend under the
+ * bottom toolbar. Like the SDK's paint loop, it requests no frames while the page is asleep (`page`).
  */
-export function startCanvasLoop(canvas: HTMLCanvasElement, draw: (f: Frame) => void): () => void {
+export function startCanvasLoop(canvas: HTMLCanvasElement, draw: (f: Frame) => void, profile: Pick<ProfileWatch, 'now' | 'onChange'>, page: PageLife): () => void {
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas2D unavailable');
   let raf = 0;
   const frame: Frame = { ctx, w: 0, h: 0, dpr: 1 };
-  const vv = window.visualViewport;
 
-  const resize = () => {
-    frame.dpr = window.devicePixelRatio || 1;
-    frame.w = vv?.width ?? canvas.clientWidth;
-    frame.h = vv?.height ?? canvas.clientHeight;
+  const resize = ({ viewport, dpr }: DeviceProfile): void => {
+    frame.dpr = dpr;
+    frame.w = viewport.width;
+    frame.h = viewport.height;
     canvas.style.width = `${frame.w}px`;
     canvas.style.height = `${frame.h}px`;
     canvas.width = Math.round(frame.w * frame.dpr);
     canvas.height = Math.round(frame.h * frame.dpr);
   };
-  resize();
-  (vv ?? window).addEventListener('resize', resize);
+  resize(profile.now);
+  // Only a new size resizes it: resizing clears the canvas.
+  const offProfile = profile.onChange((next) => {
+    if (next.viewport.width !== frame.w || next.viewport.height !== frame.h || next.dpr !== frame.dpr) resize(next);
+  });
 
   const tick = () => {
     raf = 0;
-    if (document.hidden) return; // `visibilitychange` restarts it
+    if (page.asleep) return; // waking restarts it
     ctx.setTransform(frame.dpr, 0, 0, frame.dpr, 0, 0);
     draw(frame);
     raf = requestAnimationFrame(tick);
   };
-  const visibility = () => {
-    if (document.hidden) {
+  const offPage = page.onChange((asleep) => {
+    if (asleep) {
       cancelAnimationFrame(raf);
       raf = 0;
     } else if (raf === 0) raf = requestAnimationFrame(tick);
-  };
-  document.addEventListener('visibilitychange', visibility);
-  raf = requestAnimationFrame(tick);
+  });
+  if (!page.asleep) raf = requestAnimationFrame(tick);
   return () => {
     cancelAnimationFrame(raf);
-    document.removeEventListener('visibilitychange', visibility);
-    (vv ?? window).removeEventListener('resize', resize);
+    offPage();
+    offProfile();
   };
 }
 

@@ -3,23 +3,26 @@ export type RelayMode = 'all' | 'relay';
 
 /** A connection that lived this long (ms) worked: a reset after it does not count as a failure. */
 export const RELAY_STABLE_MS = 15000;
-/** In relay mode, how long (ms) the transport may be without any connection before the relay counts as not answering. */
+/** In relay mode, how long (ms) a Peer may be without its Host before the relay counts as not answering. */
 export const RELAY_PROBE_MS = 20000;
 
 /**
  * When a transport gives up on the direct path and rejoins through the TURN relay only. Pure and
- * timer-free: every call takes the current time in ms (any monotonic clock); the transport owns the
- * one timer that calls `expire()` at `deadline`.
+ * timer-free: every call takes the current time in ms (any monotonic clock); the Session's recovery
+ * calls `expire()` from its periodic check (recovery.ts).
  *
  * In `'all'` each reset is judged by the longest-lived connection since the previous reset (one still
  * up when the reset comes ends there). One that lived `RELAY_STABLE_MS` worked and ended: the failure
  * streak restarts at 0. A shorter one grows the streak by 1. No connection at all leaves it alone:
- * nothing was tried. When the streak reaches `after`, the mode becomes `'relay'`.
+ * nothing was tried. When the streak reaches `after`, the mode becomes `'relay'`. A reset that is not
+ * judged (the page slept and its connections did not survive it) says nothing about the path: it
+ * forgets the connections since the previous reset like any other, and leaves the streak as it was.
  *
- * In `'relay'` resets do not count. Whenever no connection is up, a deadline runs: `RELAY_PROBE_MS`
- * from entering relay mode, from a reset in it, or from its last connection ending. A connection that
- * comes up cancels it. At the deadline the relay is not answering, or nobody is there to answer
- * through it: back to `'all'` with streak 0, so a relay that stops working never strands a Device.
+ * In `'relay'` resets do not count, judged or not. Whenever no connection is up, a deadline runs:
+ * `RELAY_PROBE_MS` from entering relay mode, from a reset in it, or from its last connection ending. A
+ * connection that comes up cancels it. At the deadline the relay is not answering, or nobody is there
+ * to answer through it: back to `'all'` with streak 0, so a relay that stops working never strands a
+ * Device.
  */
 export class RelayEscalation {
   private readonly after: number;
@@ -62,11 +65,15 @@ export class RelayEscalation {
     this.longest = Math.max(this.longest, now - since);
     if (this.current === 'relay' && this.open.size === 0) this.probeAt = now + RELAY_PROBE_MS;
   }
-  /** The transport drops every connection at `now` and rejoins; returns the mode the rejoin uses. */
-  reset(now: number): RelayMode {
+  /**
+   * The transport drops every connection at `now` and rejoins; returns the mode the rejoin uses.
+   * `judged` false: the connections were lost to something other than the path, so they count neither
+   * as working nor as failed.
+   */
+  reset(now: number, judged = true): RelayMode {
     for (const since of this.open.values()) this.longest = Math.max(this.longest, now - since);
     this.open.clear();
-    const longest = this.longest;
+    const longest = judged ? this.longest : -1;
     this.longest = -1;
     if (this.current === 'relay') this.probeAt = now + RELAY_PROBE_MS;
     else if (longest >= RELAY_STABLE_MS) this.streak = 0;

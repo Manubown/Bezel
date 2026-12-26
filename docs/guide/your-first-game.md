@@ -70,7 +70,7 @@ const s: TapRaceState = { phase: 'countdown', count: TAP_RACE.count, scores: …
 const publish = (): void => ctx.publish({ ...s, scores: { ...s.scores } });
 ```
 
-**Publish a copy.** `ctx.publish` hands the object to the platform; what crosses the wire is the object as it is when your handler returns (`packages/sdk/src/game-side.ts:66-71`). Mutating `s` after `publish()` in the same handler would change what was sent. Publishing a shallow copy avoids that. One `publish` is one frame to every phone; publish when something changed, not every event.
+**Publish a copy.** `ctx.publish` copies the state at the call, before the frame leaves when your handler returns (`packages/sdk/src/game-side.ts:161-167`), so mutating `s` after `publish()` in the same handler does not change what was sent. Tap Race's `publish()` hands over a shallow copy all the same; with the SDK's copy it is not needed for that. One `publish` is one frame to every phone; publish when something changed, not every event.
 
 ```ts
 ctx.timer('count', TAP_RACE.countMs);

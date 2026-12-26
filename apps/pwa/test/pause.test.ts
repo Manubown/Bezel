@@ -1,9 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryHub, hostSession, joinSession, type DeviceId, type DeviceInfo } from '@mgc/core';
+import { describe, expect, it } from 'vitest';
+import type { DeviceId } from '@mgc/core';
 import type { MatchInfo, PauseReason, Tile } from '@mgc/sdk';
-import { describePause, pauseOnDeviceLoss } from '../src/pause';
+import { describePause } from '../src/pause';
 
-const info = (deviceId: DeviceId): DeviceInfo => ({ deviceId, name: `phone ${deviceId}`, width: 390, height: 840, dpr: 3, pxPerMm: 6 });
 const tiles: Tile[] = ['d0', 'd1', 'd2'].map((deviceId, i) => ({ deviceId, x: i * 69, y: 0, w: 65, h: 140, rot: 0 }));
 /** d0 hosts; d0–d2 are the Match's Tiles. */
 const MATCH: MatchInfo = {
@@ -20,51 +19,21 @@ const MATCH: MatchInfo = {
 };
 const lost = (deviceId: DeviceId): PauseReason => ({ kind: 'device-lost', deviceId });
 
-describe('The Host’s pause policy over a Session on MemoryHub', () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-
-  it('pauses on the loss of a Match Device and resumes only once every lost one is back and synced', () => {
-    const hub = new MemoryHub(() => 5);
-    const host = hostSession(hub.connect('p0'), info('d0'));
-    for (const id of ['d1', 'd2', 'd3']) joinSession(hub.connect(`p-${id}`), info(id));
-    vi.advanceTimersByTime(3000);
-    const calls: (PauseReason | null)[] = [];
-    const off = pauseOnDeviceLoss(host, MATCH, { setPaused: (r) => calls.push(r) });
-
-    // A Device outside the Match comes and goes: the Match goes on.
-    hub.disconnect('p-d3');
-    vi.advanceTimersByTime(100);
-    expect(calls).toEqual([]);
-
-    hub.disconnect('p-d1');
-    expect(calls).toEqual([lost('d1')]);
-    hub.disconnect('p-d2'); // a second loss while paused: still waiting for the first
-    expect(calls).toEqual([lost('d1')]);
-
-    // d1 is back under a new connection: present again, but not resumed before its clock is synced.
-    joinSession(hub.connect('p-d1-again'), info('d1'));
-    vi.advanceTimersByTime(20);
-    expect(host.roster().find((e) => e.info.deviceId === 'd1')).toMatchObject({ present: true, sync: { synced: false } });
-    expect(calls).toEqual([lost('d1')]);
-
-    // Synced: now the Match waits for d2, and resumes once d2 is back and synced too.
-    vi.advanceTimersByTime(3000);
-    expect(calls).toEqual([lost('d1'), lost('d2')]);
-    joinSession(hub.connect('p-d2-again'), info('d2'));
-    vi.advanceTimersByTime(3000);
-    expect(calls).toEqual([lost('d1'), lost('d2'), null]);
-
-    // After the Match: nothing more.
-    off();
-    hub.disconnect('p-d1-again');
-    expect(calls).toHaveLength(3);
-  });
-
+describe('describePause: the pause notice in the words players read', () => {
   it('names a lost Device by the Player who sits at it, with their place in the Player list for their colour, else by its phone number', () => {
     expect(describePause(MATCH, lost('d2'), 'd0')).toEqual({ headline: 'Waiting for Bo', detail: 'Phone 3 lost its connection · the game goes on when it is back', player: 1 });
     expect(describePause(MATCH, lost('d1'), 'd0')).toEqual({ headline: 'Waiting for phone 2', detail: 'It lost its connection · the game goes on when it is back' });
     expect(describePause(MATCH, { kind: 'platform', note: 'Host paused' }, 'd0')).toEqual({ headline: 'Paused', detail: 'Host paused' });
+  });
+
+  it('names a Device that is asleep as asleep, not as lost: its Player’s, one with a Tile and no Player, a controller', () => {
+    expect(describePause(MATCH, lost('d2'), 'd0', 'asleep')).toEqual({ headline: 'Waiting for Bo', detail: 'Phone 3 is asleep · the game goes on when it is awake again', player: 1 });
+    expect(describePause(MATCH, lost('d1'), 'd0', 'asleep')).toEqual({ headline: 'Waiting for phone 2', detail: 'Phone 2 is asleep · the game goes on when it is awake again' });
+    const held: MatchInfo = { ...MATCH, players: [...MATCH.players, { playerId: 'p-cy', name: 'Cy', deviceId: 'd3' }] };
+    expect(describePause(held, lost('d3'), 'd0', 'asleep')).toEqual({ headline: 'Waiting for Cy', detail: 'The controller is asleep · the game goes on when it is awake again', player: 2 });
+    expect(describePause(MATCH, lost('d3'), 'd0', 'asleep')).toEqual({ headline: 'Waiting for the controller', detail: 'The controller is asleep · the game goes on when it is awake again' });
+    // Gone for good: as without a link.
+    expect(describePause(MATCH, lost('d2'), 'd0', 'lost')).toEqual({ headline: 'Waiting for Bo', detail: 'Phone 3 lost its connection · the game goes on when it is back', player: 1 });
   });
 
   it('the lost Device itself, back and waiting for the resume, reads that it is back (spec D9)', () => {

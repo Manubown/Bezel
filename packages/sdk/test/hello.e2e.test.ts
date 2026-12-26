@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineGame, type DeviceId, type HostContext, type JsonValue, type NetFrame, type PauseReason } from '../src';
 import { createTestMatch } from '../src/testing';
 import { isNetDown, isNetUp } from '../src/wire';
-import { matchOf, probeGame, settle, startMatch, step, tapLink, type ProbeState, type Tapped } from './harness';
+import { ADAPTERS, matchOf, probeGame, settle, startMatch, step, tapLink, type ProbeState, type Tapped } from './harness';
 
 const HOST = 'd0';
 /** One fixed step at 50 Hz. */
@@ -141,50 +141,52 @@ describe('pausedMs: how long the Match stood still on the shared clock (createTe
   });
 });
 
-describe('hello over the in-memory hub: Host + 3 Peers', () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+describe.each(ADAPTERS)('%s', (_name, adapter) => {
+  describe('hello over the in-memory hub: Host + 3 Peers', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
 
-  const CONTROLLER = 'd3';
-  const MATCH = matchOf({ tiles: ['d0', 'd1', 'd2'], controllers: [CONTROLLER], tickHz: 50 });
-  const PEERS: DeviceId[] = ['d1', 'd2', 'd3'];
-  const summary = (f: NetFrame): string => {
-    if (f.t === 'state') return `state ${(f.state as ProbeState).n}${f.to === undefined ? '' : `→${f.to}`}`;
-    if (f.t === 'holders') return `holders ${f.holders.map((h) => `${h.deviceId}=${h.playerId}`).join(' ')}`;
-    return f.t;
-  };
+    const CONTROLLER = 'd3';
+    const MATCH = matchOf({ tiles: ['d0', 'd1', 'd2'], controllers: [CONTROLLER], tickHz: 50 });
+    const PEERS: DeviceId[] = ['d1', 'd2', 'd3'];
+    const summary = (f: NetFrame): string => {
+      if (f.t === 'state') return `state ${(f.state as ProbeState).n}${f.to === undefined ? '' : `→${f.to}`}`;
+      if (f.t === 'holders') return `holders ${f.holders.map((h) => `${h.deviceId}=${h.playerId}`).join(' ')}`;
+      return f.t;
+    };
 
-  it('answers a Peer’s hello for that Device alone, and sends nothing for a Device outside the Match, the Host’s own view or the Host’s hello()', async () => {
-    const { game, rec } = probeGame({ onTick: () => {} });
-    let tap: Tapped | undefined;
-    const rig = startMatch({ game, match: MATCH, host: HOST, latencyMs: LATENCY_MS, link: (id, base) => (id === HOST ? (tap = tapLink(base)).link : base) });
-    await settle();
-    await step(rig, STEP_MS);
-    rec.host!.setHolder(CONTROLLER, 'p-ann');
-    rec.host!.publish({ n: 1 });
-    rec.host!.publish({ n: 2, to: CONTROLLER }, CONTROLLER);
-    await settle(LATENCY_MS);
+    it('answers a Peer’s hello for that Device alone, and sends nothing for a Device outside the Match, the Host’s own view or the Host’s hello()', async () => {
+      const { game, rec } = probeGame({ onTick: () => {} });
+      let tap: Tapped | undefined;
+      const rig = startMatch({ game, match: MATCH, host: HOST, latencyMs: LATENCY_MS, adapter, link: (id, base) => (id === HOST ? (tap = tapLink(base)).link : base) });
+      await settle();
+      await step(rig, STEP_MS);
+      rec.host!.setHolder(CONTROLLER, 'p-ann');
+      rec.host!.publish({ n: 1 });
+      rec.host!.publish({ n: 2, to: CONTROLLER }, CONTROLLER);
+      await settle(LATENCY_MS);
 
-    const heard = new Map(PEERS.map((id): [DeviceId, string[]] => [id, []]));
-    for (const id of PEERS) rig.devices.get(id)!.session.onMessage('match', (f) => heard.get(id)!.push(summary(f as NetFrame)));
-    const host = rig.devices.get(HOST)!;
-    const hostView = (): string[] => tap!.down.view.filter((f) => f.t !== 'clock').map((f) => f.t);
-    const viewBefore = hostView();
-    const eventsBefore = host.events.length;
+      const heard = new Map(PEERS.map((id): [DeviceId, string[]] => [id, []]));
+      for (const id of PEERS) rig.devices.get(id)!.session.onMessage('match', (f) => heard.get(id)!.push(summary(f as NetFrame)));
+      const host = rig.devices.get(HOST)!;
+      const hostView = (): string[] => tap!.down.view.filter((f) => f.t !== 'clock').map((f) => f.t);
+      const viewBefore = hostView();
+      const eventsBefore = host.events.length;
 
-    host.handle.deliver({ v: 1, t: 'hello' }, 'd9');
-    tap!.inject('view', { v: 1, t: 'hello' });
-    host.handle.hello();
-    await settle(2 * LATENCY_MS);
-    expect(Object.fromEntries(heard)).toEqual({ d1: [], d2: [], d3: [] });
-    expect(hostView()).toEqual(viewBefore);
-    expect(host.events).toHaveLength(eventsBefore);
-    expect(rec.messages).toEqual([]);
+      host.handle.deliver({ v: 1, t: 'hello' }, 'd9');
+      tap!.inject('view', { v: 1, t: 'hello' });
+      host.handle.hello();
+      await settle(2 * LATENCY_MS);
+      expect(Object.fromEntries(heard)).toEqual({ d1: [], d2: [], d3: [] });
+      expect(hostView()).toEqual(viewBefore);
+      expect(host.events).toHaveLength(eventsBefore);
+      expect(rec.messages).toEqual([]);
 
-    // The same from the Controller's runtime: its Holder, then its retained states, to it alone.
-    rig.devices.get(CONTROLLER)!.handle.hello();
-    await settle(2 * LATENCY_MS);
-    expect(Object.fromEntries(heard)).toEqual({ d1: [], d2: [], d3: ['holders d3=p-ann', 'state 1', 'state 2→d3'] });
+      // The same from the Controller's runtime: its Holder, then its retained states, to it alone.
+      rig.devices.get(CONTROLLER)!.handle.hello();
+      await settle(2 * LATENCY_MS);
+      expect(Object.fromEntries(heard)).toEqual({ d1: [], d2: [], d3: ['holders d3=p-ann', 'state 1', 'state 2→d3'] });
+    });
   });
 });
 

@@ -26,6 +26,14 @@ _Avoid_: Client, guest
 A server outside the table that carries a Device's connection when no direct path to the other Device works.
 _Avoid_: Proxy, bridge; not the servers Devices find each other through (signaling), and not the Host passing Peers' messages on (routing)
 
+**Asleep**:
+A Device whose page is in the background or whose screen is locked: still part of the Session, but not answering until it returns.
+_Avoid_: Lost (a lost Device's connection has ended), away, idle, hidden
+
+**Device profile**:
+What kind of phone a Device is and what its browser can do: its make, whether the app is installed there, how many pixels its screen has per millimetre, whether it can keep its own screen on.
+_Avoid_: Platform, user agent, capabilities
+
 ### Surface
 
 **Tile**:

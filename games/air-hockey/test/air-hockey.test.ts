@@ -169,6 +169,27 @@ const CORAL = '#ff6b4a';
 const TEAL = '#2ec4b6';
 const IVORY = '#f2f0ea';
 
+/** Air Hockey with every state each view's `onState` heard, in order, kept per Device: what its tones are read off. */
+function listened(): { game: Game; got(deviceId: DeviceId): AirHockeyState[] } {
+  const heard = new Map<DeviceId, AirHockeyState[]>();
+  const game: Game = {
+    ...airHockey,
+    view(ctx) {
+      const handlers = airHockey.view(ctx);
+      const states: AirHockeyState[] = [];
+      heard.set(ctx.deviceId, states);
+      return {
+        ...handlers,
+        onState(state, at) {
+          states.push(state as AirHockeyState);
+          handlers.onState?.(state, at);
+        },
+      };
+    },
+  };
+  return { game, got: (deviceId) => heard.get(deviceId) ?? [] };
+}
+
 /** Air Hockey whose host publishes `state` at the start and nothing after: every view draws from it. */
 const only = (state: AirHockeyState): Game => ({
   ...airHockey,
@@ -177,7 +198,7 @@ const only = (state: AirHockeyState): Game => ({
     return {};
   },
 });
-/** A state mid-play: the puck at `puck`, both paddles home, no score, no rest, no hold; `more` overrides. */
+/** A state mid-play: the puck at `puck`, both paddles home, no score, no rest, no hold, no hit yet; `more` overrides. */
 const playing = (puck: AirHockeyState['puck'], more: Partial<AirHockeyState> = {}): AirHockeyState => ({
   puck,
   pads: [
@@ -187,6 +208,7 @@ const playing = (puck: AirHockeyState['puck'], more: Partial<AirHockeyState> = {
   score: [0, 0],
   wait: 0,
   hold: [],
+  hits: 0,
   ...more,
 });
 
@@ -213,15 +235,16 @@ const trailOf = (t: TestMatch<AirHockeyState>, deviceId: DeviceId) =>
   inked(t, deviceId).flatMap((c) => ((c.op === 'moveTo' || c.op === 'lineTo') && c.stroke === IVORY ? [{ x: c.args[0] as number, y: c.args[1] as number }] : []));
 
 describe('Air Hockey', () => {
-  it('declares 1–2 Tiles, no Controllers, 2 Players, bots, the column then the row template, 60 Hz, and imports nothing but the SDK', () => {
-    const { tiles, controllers, players, templates, bots, tickHz } = airHockey.manifest;
-    expect({ tiles, controllers, players, templates, bots, tickHz }).toEqual({
+  it('declares 1–2 Tiles, no Controllers, 2 Players, bots, the column then the row template, 60 Hz, states a view may skip, and imports nothing but the SDK', () => {
+    const { tiles, controllers, players, templates, bots, tickHz, states } = airHockey.manifest;
+    expect({ tiles, controllers, players, templates, bots, tickHz, states }).toEqual({
       tiles: { min: 1, max: 2 },
       controllers: { min: 0, max: 0 },
       players: { min: 2, max: 2 },
       templates: ['column', 'row'],
       bots: true,
       tickHz: 60,
+      states: 'latest',
     });
 
     const dir = fileURLToPath(new URL('../src/', import.meta.url));
@@ -648,12 +671,14 @@ describe.each(FAR)('Air Hockey’s sound, $name: which phone asks for which tone
   });
 
   it('sounds a paddle meeting the puck on the phone the puck is on, once while the paddle keeps against it', () => {
-    // The puck comes at Ann's paddle and ends the step against it; then her paddle pushes it on.
-    const struck = playing({ x: 36, y: 75, vx: 85, vy: 0 }, { pads: annAt(22) });
+    // The puck comes at Ann's paddle and ends the step against it, a hit; then her paddle pushes it on, none.
+    const struck = playing({ x: 36, y: 75, vx: 85, vy: 0 }, { pads: annAt(22), hits: 1 });
     expect(heard(playing({ x: 40, y: 75, vx: -100, vy: 0 }, { pads: annAt(22) }), struck)).toEqual(['hit', undefined]);
-    expect(heard(struck, playing({ x: 38, y: 75, vx: 90, vy: 0 }, { pads: annAt(24) }))).toEqual([undefined, undefined]);
+    expect(heard(struck, playing({ x: 38, y: 75, vx: 90, vy: 0 }, { pads: annAt(24), hits: 1 }))).toEqual([undefined, undefined]);
     // Bo's paddle at home meets one coming at it.
-    expect(heard(playing({ x: 100, y: 75, vx: 100, vy: 0 }), playing({ x: 108, y: 75, vx: -85, vy: 0 }))).toEqual([undefined, 'hit']);
+    expect(heard(playing({ x: 100, y: 75, vx: 100, vy: 0 }), playing({ x: 108, y: 75, vx: -85, vy: 0 }, { hits: 1 }))).toEqual([undefined, 'hit']);
+    // A view that skipped the state of the strike: the puck already off the paddle, turned round. A hit, not a bounce.
+    expect(heard(playing({ x: 40, y: 75, vx: -100, vy: 0 }, { pads: annAt(22) }), playing({ x: 50, y: 75, vx: 80, vy: 0 }, { pads: annAt(22), hits: 1 }))).toEqual(['hit', undefined]);
   });
 
   it('sounds a bounce on both phones while the puck straddles the gap between them', () => {
@@ -668,7 +693,7 @@ describe.each(FAR)('Air Hockey’s sound, $name: which phone asks for which tone
 
   it('asks for no tone with the sound off, nor without an earlier state, nor at a serve after a crawl, nor while play holds', () => {
     const wall = [playing({ x: 30, y: 7, vx: 50, vy: -80 }), playing({ x: 31, y: 6, vx: 50, vy: 68 })] as const;
-    const hit = [playing({ x: 40, y: 75, vx: -100, vy: 0 }, { pads: annAt(22) }), playing({ x: 36, y: 75, vx: 85, vy: 0 }, { pads: annAt(22) })] as const;
+    const hit = [playing({ x: 40, y: 75, vx: -100, vy: 0 }, { pads: annAt(22) }), playing({ x: 36, y: 75, vx: 85, vy: 0 }, { pads: annAt(22), hits: 1 })] as const;
     const goal = [playing({ x: 141, y: 75, vx: 200, vy: 0 }), playing({ ...MID, vx: 90, vy: 0 }, { score: [1, 0], wait: 1 })] as const;
     for (const [prev, next] of [wall, hit, goal]) expect(heard(prev, next, false)).toEqual([undefined, undefined]);
     expect(heard(undefined, wall[1])).toEqual([undefined, undefined]);
@@ -694,5 +719,47 @@ describe.each(FAR)('Air Hockey’s sound, $name: which phone asks for which tone
     expect(both('goal')).toBe(6);
     expect(both('win')).toBe(1);
     expect(tones.filter((phones) => phones.includes('hit')).length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('on a phone that lost several states in a row, once a strike among them and once a goal, sounds each once and shows the newest state', async () => {
+    const { game, got } = listened();
+    const t = await createTestMatch<AirHockeyState>({ game, match: TWO });
+    const ann = finger(t, 'd0');
+    await finger(t, 'd1').to(BO_CORNER);
+    /** Ann's paddle, mid-table, 27 mm along and then 3 mm further each move, one move a step: it meets the resting puck on its eleventh. */
+    const moves = async (from: number, to: number): Promise<void> => {
+      for (let k = from; k <= to; k++) {
+        await ann.to({ x: 27 + 3 * k, y: 75 });
+        await step(t);
+      }
+    };
+    await moves(0, 8);
+    const [mine, all] = [got('d1').length - 1, got('d0').length - 1];
+    // Bo's phone loses the next six states sent to it the lossy way: the strike's among them.
+    t.drop('d1', 1, 6);
+    await moves(9, 12);
+    await ann.to(ANN_CORNER);
+    // A few steps before the puck goes into Bo's goal, six more: the goal's among them. Then on until the serve leaves the centre.
+    await run(t, 1000, (s) => s.puck.x > 125);
+    t.drop('d1', 1, 6);
+    await run(t, 1200);
+    const seen = got('d1').slice(mine);
+    const sent = got('d0').slice(all);
+    expect(sent.at(-1)!).toMatchObject({ score: [1, 0], wait: 0, hits: 1 });
+
+    // His view heard what the Host published in its order, none twice, with three or more in a row missing.
+    const order = seen.map((s) => sent.findIndex((p) => JSON.stringify(p) === JSON.stringify(s)));
+    expect(order[0]).toBe(0);
+    const gaps = order.slice(1).map((k, i) => k - order[i]!);
+    for (const gap of gaps) expect(gap).toBeGreaterThan(0);
+    expect(Math.max(...gaps)).toBeGreaterThan(3);
+    // Read off the states it heard, as the view reads them: the hit and then the goal, once each, and no bounce.
+    const tones = seen.slice(1).map((s, i) => toneOf(seen[i], s, TWO.tiles[1], true));
+    expect(tones.filter((tone) => tone !== undefined)).toEqual(['hit', 'goal']);
+    // And it holds the newest state, as the Host's own view does, and draws the puck where that state puts it.
+    expect(t.latest('d1')).toEqual(t.latest('d0'));
+    const puck = (id: DeviceId) => t.drawn(id).find((op) => op[0] === 'arc' && op[3] === R)!;
+    expect(puck('d1')[1]).toBeCloseTo(puck('d0')[1] as number, 6);
+    expect(puck('d1')[2]).toBeCloseTo(puck('d0')[2] as number, 6);
   });
 });

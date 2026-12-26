@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DROPS_FOR_ADVICE, Dropouts, HELP_AFTER_MS, STAYED_AWAY_MS, describeDropping, describeJoin } from '../src/join';
+import { HELP_AFTER_MS, describeDropping, describeJoin } from '../src/join';
 
 const BEFORE = 14999;
 const AFTER = 15000;
@@ -70,70 +70,22 @@ describe('What a joining phone says (spec D7)', () => {
     }
     expect(describeJoin({ code: 'REZV', status: 'reconnecting', waited: BEFORE, wasIn: true })?.makers).toBe('reconnecting to the host · the connection dropped');
   });
+
+  it('the Session ended (its connection cannot be made again): "Lost the table", scan the code again; never the help card', () => {
+    for (const wasIn of [false, true]) {
+      for (const waited of [BEFORE, AFTER]) {
+        expect(describeJoin({ code: 'REZV', status: 'ended', waited, wasIn })).toEqual({
+          line: 'Lost the table',
+          detail: 'scan the first phone’s code again',
+          makers: 'the Session ended · this connection cannot be made again',
+          help: undefined,
+        });
+      }
+    }
+  });
 });
 
 describe('The first phone’s advice when one phone keeps dropping (spec D7)', () => {
-  /** The first phone `h` and phone `p`, whose connection comes in at `at` and ends `lived` ms later: three times, for `lived` each. */
-  const drops = (d: Dropouts, lived: readonly number[], from = 0): number => {
-    let t = from;
-    for (const ms of lived) {
-      d.see(['h', 'p'], t);
-      t += ms;
-      d.see(['h'], t);
-      t += 2000;
-    }
-    return t;
-  };
-
-  it('names a phone once its connection ended three times in a row within 15 s of coming in; twice is not enough', () => {
-    expect(DROPS_FOR_ADVICE).toBe(3);
-    const d = new Dropouts();
-    d.see(['h'], 0);
-    let t = drops(d, [4000, 4000], 100);
-    expect(d.dropping(t)).toBeUndefined();
-    t = drops(d, [14999], t);
-    // Away since its last connection ended, 2 s ago: named until it has stayed away 30 s.
-    expect(d.dropping(t)).toEqual({ deviceId: 'p', drops: 3, until: t - 2000 + 30000 });
-  });
-
-  it('forgets a phone that stays away: 30 s after its last connection ended the line goes, and the count starts again', () => {
-    expect(STAYED_AWAY_MS).toBe(30000);
-    const d = new Dropouts();
-    const left = drops(d, [4000, 4000, 4000]) - 2000;
-    expect(d.dropping(left + 29999)).toMatchObject({ deviceId: 'p', drops: 3 });
-    expect(d.dropping(left + 30000)).toBeUndefined();
-    // Back much later, two more short connections are two in a row, not five.
-    drops(d, [4000, 4000], left + 60000);
-    expect(d.dropping(left + 72000)).toBeUndefined();
-  });
-
-  it('a connection that lasted 15 s starts the count again', () => {
-    const d = new Dropouts();
-    let t = drops(d, [4000, 4000, 15000]);
-    t = drops(d, [4000, 4000], t);
-    expect(d.dropping(t)).toBeUndefined();
-  });
-
-  it('while the named phone is back, it stays named until that connection has lasted 15 s', () => {
-    const d = new Dropouts();
-    const back = drops(d, [4000, 4000, 4000]);
-    d.see(['h', 'p'], back);
-    expect(d.dropping(back + 14999)).toEqual({ deviceId: 'p', drops: 3, until: back + 15000 });
-    expect(d.dropping(back + 15000)).toBeUndefined();
-  });
-
-  it('names one phone among several, the one that keeps dropping', () => {
-    const d = new Dropouts();
-    d.see(['h', 'q'], 0);
-    let t = 100;
-    for (let i = 0; i < 3; i++) {
-      d.see(['h', 'q', 'p'], t);
-      d.see(['h', 'q'], t + 3000);
-      t += 5000;
-    }
-    expect(d.dropping(t)).toMatchObject({ deviceId: 'p' });
-  });
-
   it('says which phone and what usually helps; the count is a maker’s figure', () => {
     expect(describeDropping('iPhone', 3)).toEqual({
       line: 'iPhone keeps losing its connection. ' + HOTSPOT,

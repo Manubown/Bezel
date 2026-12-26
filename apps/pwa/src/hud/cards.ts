@@ -1,119 +1,127 @@
-import type { HudOptions, LastMatch, Play, Sheet } from '../hud';
-import { spendsOffer, type CardEnd } from '../install';
-import type { Notice } from '../result';
+import type { HudOptions } from '../hud';
+import type { Act } from '../screen';
+import type { HelpView, PauseView, ResultView } from '../screen/cards';
+import { CODE_LENGTH } from '../sessioncode';
 import { offerHtml, wireOffer } from './install';
-import { describeLast, esc, inColour } from './shared';
+import { esc, inColour } from './shared';
+
+/** The result card's buttons, by what they do. */
+const ACTION_CLASS: Partial<Record<Act['do'], string>> = { 'play-again': 'again', 'change-game': 'change' };
 
 /**
- * How the last Match ended, over the lobby on every Device that ran it: the winner, or why it closed. Gone while a
- * Match runs. The Host's (`sheet` given) offers Play again (the lobby's `startAgain`, a refusal in words) and
- * Change game (the sheet unfolded), and is done once the sheet is unfolded; the Peers' say the first phone starts
- * the next game, until tapped. Below that, the install offer (`installOffer`'s card) on the first card it is due; once
- * its person closes that card or taps Install on it, the offer is spent and does not return to a card; a Peer's card
- * the next Match replaced leaves it for the next one (`spendsOffer`). `closed`: a tap closed a Peer's card, for the HUD
- * to render again (the help card waits for the result card, `describeJoin`).
+ * The result card (`ResultView`), rebuilt only when its words change; the refusal under Play again is set in place.
+ * The offer's own taps leave the card where it is: Install asks the browser (`wireOffer`) and is reported as
+ * `{ do: 'install', from: 'card' }`. `host`: the Host's card, which a tap does not close. Returns its draw.
  */
-export function lastCard({ play, lobby, install, maker }: Pick<HudOptions, 'play' | 'lobby' | 'install' | 'maker'>, sheet: Sheet | undefined, closed: () => void): LastCard {
+export function resultCard(act: (a: Act) => void, o: Pick<HudOptions, 'install'>, host: boolean): (view: ResultView | undefined) => void {
   const card = document.createElement('section');
-  card.className = sheet ? 'result' : 'result closes';
+  card.className = host ? 'result' : 'result closes';
   card.hidden = true;
   document.body.append(card);
-  let shown: LastMatch | undefined;
-  let dismissed: LastMatch | undefined;
-  /** The card on show carries the install offer, not spent yet. */
-  let offering = false;
-  /** The card that carried the offer went (`spendsOffer`). */
-  const went = (end: CardEnd): void => {
-    if (!offering) return;
-    offering = false;
-    if (spendsOffer(end)) install.dismiss();
-  };
-  wireOffer(card, install);
-  /** Why the last Play again was refused; stale as soon as the lobby changes. */
-  let refusal = '';
-  lobby.onChange(() => (refusal = ''));
-
-  const render = (): void => {
-    const last = play.last;
-    // The unfolded sheet carries the last Match in its line, and Start: the card has done its part.
-    if (sheet?.open) dismissed = last;
-    card.hidden = play.running || !last || last === dismissed;
-    // The card that carried the offer went: the Host's only by its person's hand (Play again, Change game, the sheet); a
-    // Peer's by a tap, or replaced by the next Match the Host started.
-    if (offering && (card.hidden || last !== shown)) went(!sheet && (play.running || last !== shown) ? 'replaced' : 'closed');
-    if (card.hidden || !last) return;
-    if (last !== shown) {
-      shown = last;
-      refusal = '';
-      const { headline, detail, player } = describeLast(last, maker);
-      const offer = install.offer().card;
-      offering = offer !== undefined;
-      card.innerHTML =
-        `<div role="status"><p class="result-head"${inColour(player)}>${esc(headline)}</p>` +
-        (detail ? `<p class="result-detail">${esc(detail)}</p>` : '') +
-        (sheet ? '' : `<p class="result-next">The first phone starts the next game</p>`) +
-        `</div>` +
-        (sheet
-          ? `<div class="result-actions"><button type="button" class="again">Play again</button><button type="button" class="change">Change game</button></div><p class="result-refusal" role="alert"></p>`
-          : '') +
-        (offer ? offerHtml(offer) : '') +
-        (sheet ? '' : `<p class="result-hint">Tap to close</p>`);
-    }
-    // Installed from this card: the offer goes (the row with it; a spent offer keeps its row, and stays on this card).
-    const offer = card.querySelector<HTMLElement>('.offer');
-    if (offer) offer.hidden = !install.offer().row;
-    const said = card.querySelector('.result-refusal');
-    if (said) said.textContent = refusal;
-  };
+  // Before the card's own listener: the browser's install is asked for before the tap is reported.
+  wireOffer(card, o.install);
+  /** The view on show, and the words its markup was built from. */
+  let shown: ResultView | undefined;
+  let built = '';
 
   card.addEventListener('click', (e) => {
+    if (!shown) return;
     const target = e.target as HTMLElement;
-    // The offer's own taps (`wireOffer`) leave the card where it is; Install uses the offer.
     if (target.closest('.offer')) {
-      if (target.closest('.offer-install')) went('used');
+      if (target.closest('.offer-install')) act({ do: 'install', from: 'card' });
       return;
     }
-    const button = target.closest('button');
-    if (!sheet) {
-      dismissed = play.last;
-      closed();
-    } else if (button?.classList.contains('change')) sheet.unfold();
-    else if (button?.classList.contains('again')) {
-      try {
-        lobby.startAgain();
-      } catch (err) {
-        refusal = err instanceof Error ? err.message : String(err);
-        render();
-      }
-    }
+    const button = target.closest<HTMLButtonElement>('.result-actions button');
+    const action = button ? shown.actions?.[[...button.parentElement!.children].indexOf(button)] : undefined;
+    if (action) act(action.act);
+    else if (shown.close) act(shown.close.act);
   });
-  return {
-    render,
-    get open() {
-      return !card.hidden;
-    },
+
+  return (view) => {
+    shown = view;
+    card.hidden = !view;
+    if (!view) return;
+    const { refusal, ...words } = view;
+    const key = JSON.stringify(words);
+    if (key !== built) {
+      built = key;
+      const { headline, detail, player, next, actions, offer, close } = words;
+      card.innerHTML =
+        `<div role="status"><p class="result-head"${inColour(player)}>${esc(headline)}</p>` +
+        (detail === undefined ? '' : `<p class="result-detail">${esc(detail)}</p>`) +
+        (next === undefined ? '' : `<p class="result-next">${esc(next)}</p>`) +
+        `</div>` +
+        (actions
+          ? `<div class="result-actions">${actions.map((b) => `<button type="button" class="${ACTION_CLASS[b.act.do] ?? ''}">${esc(b.label)}</button>`).join('')}</div><p class="result-refusal" role="alert"></p>`
+          : '') +
+        (offer ? offerHtml(offer) : '') +
+        (close ? `<p class="result-hint">${esc(close.label)}</p>` : '');
+    }
+    const said = card.querySelector('.result-refusal');
+    if (said) said.textContent = refusal ?? '';
   };
 }
 
-/** The result card: its render, and whether it showed at the last one. */
-export interface LastCard {
-  render(): void;
-  readonly open: boolean;
-}
-
-/** Over a running Match on every Device: who a pause waits for, or (Host) that its own view stopped. */
-export function pauseCard(play: Readonly<Play>): () => void {
+/** The pause card (`PauseView`), over a running Match. Rebuilt only when its words or its Player change. Returns its draw. */
+export function pauseCard(): (view: PauseView | undefined) => void {
   const card = document.createElement('section');
   card.className = 'pause';
   card.setAttribute('role', 'status');
   card.hidden = true;
   document.body.append(card);
-  let shown: Notice | undefined;
-  return () => {
-    const notice = play.running ? (play.paused ?? play.stopped) : undefined;
-    card.hidden = !notice;
-    if (!notice || notice === shown) return;
-    shown = notice;
-    card.innerHTML = `<p class="pause-head"${inColour(notice.player)}>${esc(notice.headline)}</p><p class="pause-detail">${esc(notice.detail)}</p>`;
+  let shown: PauseView | undefined;
+  return (view) => {
+    card.hidden = !view;
+    if (!view || (view.headline === shown?.headline && view.detail === shown.detail && view.player === shown.player)) return;
+    shown = view;
+    card.innerHTML = `<p class="pause-head"${inColour(view.player)}>${esc(view.headline)}</p><p class="pause-detail">${esc(view.detail)}</p>`;
+  };
+}
+
+/**
+ * The help card (`HelpView`), over the lobby: what to check, Try again, and the code field, built once with this page's
+ * `code` so what is typed there stays; the field sends what is typed as `{ do: 'join-code' }`. Rebuilt only when its
+ * words change. Returns its draw.
+ */
+export function helpCard(act: (a: Act) => void, code: string): (view: HelpView | undefined) => void {
+  const card = document.createElement('section');
+  card.className = 'help';
+  card.setAttribute('role', 'status');
+  card.hidden = true;
+  card.innerHTML = `
+    <p class="help-head"></p>
+    <ul class="help-advice"></ul>
+    <button type="button" class="help-retry"></button>
+    <form class="help-code">
+      <input name="room" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="${CODE_LENGTH}" value="${esc(code)}" placeholder="Code" aria-label="Table code" />
+      <button type="submit"></button>
+    </form>`;
+  document.body.append(card);
+  const head = card.querySelector('.help-head')!;
+  const advice = card.querySelector('.help-advice')!;
+  const retry = card.querySelector<HTMLButtonElement>('.help-retry')!;
+  const form = card.querySelector<HTMLFormElement>('.help-code')!;
+  const join = form.querySelector<HTMLButtonElement>('button')!;
+  /** The view on show, and the words the card was filled with. */
+  let shown: HelpView | undefined;
+  let built = '';
+  retry.addEventListener('click', () => {
+    if (shown) act(shown.retry.act);
+  });
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    act({ do: 'join-code', code: (form.elements.namedItem('room') as HTMLInputElement).value });
+  });
+  return (view) => {
+    shown = view;
+    card.hidden = !view;
+    if (!view) return;
+    const key = JSON.stringify(view);
+    if (key === built) return;
+    built = key;
+    head.textContent = view.headline;
+    advice.innerHTML = view.advice.map((a) => `<li>${esc(a)}</li>`).join('');
+    retry.textContent = view.retry.label;
+    join.textContent = view.join;
   };
 }

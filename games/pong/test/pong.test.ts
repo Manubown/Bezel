@@ -91,23 +91,25 @@ async function boLifts(t: TestMatch<PongState>, ms: number): Promise<number> {
   return t.now();
 }
 
-/**
- * Pong whose host's states reach no view while `link.stalled` is set, as when a lost packet holds up everything
- * behind it on the ordered data channel: the views draw on from the last state they got.
- */
-function stalling(): { game: Game; link: { stalled: boolean } } {
-  const link = { stalled: false };
+/** Pong with every state each view's `onState` heard, in order, kept per Device: what its tones are read off. */
+function listened(): { game: Game; got(deviceId: DeviceId): PongState[] } {
+  const heard = new Map<DeviceId, PongState[]>();
   const game: Game = {
     ...pong,
-    host: (ctx) =>
-      pong.host({
-        ...ctx,
-        publish(state, to) {
-          if (!link.stalled) ctx.publish(state, to);
+    view(ctx) {
+      const handlers = pong.view(ctx);
+      const states: PongState[] = [];
+      heard.set(ctx.deviceId, states);
+      return {
+        ...handlers,
+        onState(state, at) {
+          states.push(state as PongState);
+          handlers.onState?.(state, at);
         },
-      }),
+      };
+    },
   };
-  return { game, link };
+  return { game, got: (deviceId) => heard.get(deviceId) ?? [] };
 }
 
 /** Pong whose host publishes `state` at the start and nothing after: every view draws from it however old it grows. */
@@ -157,9 +159,16 @@ const trailOf = (t: TestMatch<PongState>, deviceId: DeviceId) =>
   inked(t, deviceId).flatMap((c) => (c.op === 'moveTo' || c.op === 'lineTo' ? [{ x: c.args[0] as number, y: c.args[1] as number }] : []));
 
 describe('Pong', () => {
-  it('declares 1–4 Tiles, no Controllers, 2 Players, bots, the row template, and imports nothing but the SDK', () => {
-    const { tiles, controllers, players, templates, bots } = pong.manifest;
-    expect({ tiles, controllers, players, templates, bots }).toEqual({ tiles: { min: 1, max: 4 }, controllers: { min: 0, max: 0 }, players: { min: 2, max: 2 }, templates: ['row'], bots: true });
+  it('declares 1–4 Tiles, no Controllers, 2 Players, bots, the row template, states a view may skip, and imports nothing but the SDK', () => {
+    const { tiles, controllers, players, templates, bots, states } = pong.manifest;
+    expect({ tiles, controllers, players, templates, bots, states }).toEqual({
+      tiles: { min: 1, max: 4 },
+      controllers: { min: 0, max: 0 },
+      players: { min: 2, max: 2 },
+      templates: ['row'],
+      bots: true,
+      states: 'latest',
+    });
 
     const dir = fileURLToPath(new URL('../src/', import.meta.url));
     const files = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => /\.[cm]?[jt]sx?$/.test(f));
@@ -549,11 +558,10 @@ describe('Pong', () => {
   it('draws the ball on across the middle Tile through a stall in delivery, at most a second past its last state', async () => {
     const three = rowMatch(3);
     const [first, middle] = three.tiles as [Tile, Tile, Tile];
-    const { game, link } = stalling();
-    const t = await createTestMatch<PongState>({ game, match: three });
-    // Ann and Bo rally until the ball is on Ann's Tile heading east; then no state gets through.
+    const t = await createTestMatch<PongState>({ game: pong, match: three });
+    // Ann and Bo rally until the ball is on Ann's Tile heading east; then nothing crosses the middle Tile's link for 5 s.
     await play(t, [tracks(), tracks()], 30_000, (s) => s.wait === 0 && s.ball.vx > 0 && s.ball.x > 40 && s.ball.x < first.x + first.w, three);
-    link.stalled = true;
+    t.stall('d1', 5000);
     const { state: s, t: at } = t.latest('d1')!;
     expect(s.ball.x).toBeLessThan(first.x + first.w);
     expect(s.ball.vx).toBeGreaterThan(0);
@@ -582,6 +590,35 @@ describe('Pong', () => {
       expect(ballDrawn(t, 'd1').y).toBeCloseTo(capped.y, 6);
     }
     expect(t.latest('d1')!.t).toBe(at);
+  });
+
+  it('shows a view that lost several states in a row, a point among them, the newest state, and sounds the point there once', async () => {
+    const { game, got } = listened();
+    const t = await createTestMatch<PongState>({ game, match: TWO });
+    // Ann returns everything, Bo nothing: play until the ball is past Bo's paddle, at most eight steps from Ann's point.
+    await play(t, [tracks(), dodges], 10_000, (s) => s.wait === 0 && s.ball.vx > 0 && s.ball.x > CONTACT[1]);
+    const [mine, all] = [got('d1').length - 1, got('d0').length - 1];
+    // Bo's phone loses the next ten states sent to it the lossy way; then play runs on until the ball leaves the centre again.
+    t.drop('d1', 1, 10);
+    await play(t, [tracks(), dodges], 1000);
+    const seen = got('d1').slice(mine);
+    const sent = got('d0').slice(all);
+    expect(sent.at(-1)!).toMatchObject({ score: [1, 0], wait: 0 });
+
+    // His view heard what the Host published in its order, none twice, with three or more in a row missing.
+    const order = seen.map((s) => sent.findIndex((p) => JSON.stringify(p) === JSON.stringify(s)));
+    expect(order[0]).toBe(0);
+    const gaps = order.slice(1).map((k, i) => k - order[i]!);
+    for (const gap of gaps) expect(gap).toBeGreaterThan(0);
+    expect(Math.max(...gaps)).toBeGreaterThan(3);
+    // Read off the states it heard, as the view reads them: the point sounds once, the win never.
+    const tones = seen.slice(1).map((s, i) => toneOf(seen[i], s, TWO.tiles[1], true));
+    expect(tones.filter((tone) => tone === 'goal')).toHaveLength(1);
+    expect(tones).not.toContain('win');
+    // And it holds the newest state, as the Host's own view does, and draws the ball where that state puts it.
+    expect(t.latest('d1')).toEqual(t.latest('d0'));
+    expect(ballDrawn(t, 'd1').x).toBeCloseTo(ballDrawn(t, 'd0').x, 6);
+    expect(ballDrawn(t, 'd1').y).toBeCloseTo(ballDrawn(t, 'd0').y, 6);
   });
 
   it('under a 300 ms old state still draws a held ball where it stopped and a resting one only after its rest', async () => {

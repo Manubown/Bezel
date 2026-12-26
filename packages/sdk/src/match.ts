@@ -27,9 +27,11 @@ export interface MatchOptions {
   /**
    * Forwards `frame` over the platform Transport. On the Host, `to` omitted =
    * every other Device. A Peer's frames are all for the Host and carry no `to`:
-   * the platform delivers them there.
+   * the platform delivers them there. `delivery` is the Transport's: `'latest'`
+   * only for a state of a `'latest'` Match (`MatchInfo.states`), which may then
+   * be lost or overtaken; omitted, the frame goes ordered.
    */
-  send(frame: NetFrame, to?: DeviceId): void;
+  send(frame: NetFrame, to?: DeviceId, delivery?: 'ordered' | 'latest'): void;
   onEvent(e: MatchEvent): void;
   /** True on the Host: also runs the host side of the Game. */
   authority?: boolean;
@@ -92,9 +94,16 @@ export const MAX_CATCH_UP_STEPS = 5;
 export const CLOCK_EVERY_MS = 2000;
 /** A link whose game has not said `ready` this long after it was opened is lost. */
 export const READY_TIMEOUT_MS = 5000;
+/** A link whose game has not answered `close` with `bye` this long after it was posted is closed without it. */
+export const BYE_TIMEOUT_MS = 1000;
 /** More than this many faults on one link within `FAULT_WINDOW_MS` close it. */
 export const FAULT_LIMIT = 3;
 export const FAULT_WINDOW_MS = 5000;
+/**
+ * A `'latest'` Match (`MatchInfo.states`): how often the Host sends again, ordered, each newest state that went only
+ * the lossy way, so the last state published always arrives within this plus the latency.
+ */
+export const KEY_MS = 200;
 
 type StateFrame = Extract<Down, { t: 'state' }>;
 type PauseFrame = Extract<Down, { t: 'pause' }>;
@@ -130,13 +139,20 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
   const win = o.self.mount.ownerDocument.defaultView;
   if (!win) throw new Error('runMatch: mount is not in a window');
   const { pxPerMm } = o.self;
+  /** The Game said every state is the whole picture: states may travel lossy and a Peer shows none older than one it showed. */
+  const latest = o.match.states === 'latest';
   /** The fixed step; 0 = an event-driven host, no ticks. */
   const dt = o.match.tickHz > 0 ? 1 / o.match.tickHz : 0;
   const dtMs = o.match.tickHz > 0 ? 1000 / o.match.tickHz : 0;
 
   let over = false;
-  /** The host game sent `end`: the Match closes once the frames it posted in that turn are answered. */
-  let ending = false;
+  /**
+   * The host game sent `end`: only its link got `close` so far. Its requests
+   * are refused until that link is gone (its `bye`, or `BYE_TIMEOUT_MS`), then
+   * the Match closes on every Device with the result: this call, which a
+   * `stop` in between makes at once. Until then the Match is not paused.
+   */
+  let ending: (() => void) | undefined;
   let opening = o.authority ? 2 : 1;
   const opened = (): void => {
     if (--opening === 0) o.onEvent({ t: 'started' });
@@ -159,6 +175,19 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
     retained.set(f.to, f);
   };
   const retainedFor = (d: DeviceId): StateFrame[] => [...retained.values()].filter((f) => f.to === undefined || f.to === d);
+
+  // The reliable tail of a `'latest'` Match, on the Host: the audiences (the
+  // broadcast, or one Device alone) whose newest state, the retained one, went
+  // only the lossy way. Every `KEY_MS`, before `pause` and before the close,
+  // that state goes again, ordered, so the last one published always arrives.
+  // Nothing is owed while paused: the pause sent it, and a state published
+  // meanwhile goes ordered on resume.
+  const owed = new Set<DeviceId | undefined>();
+  const sendOwed = (): void => {
+    if (owed.size === 0) return;
+    for (const [to, f] of retained) if (owed.has(to)) o.send(f, to);
+    owed.clear();
+  };
 
   // Every Controller's Holder, nobody at first. On the Host the host game's
   // accepted `set-holder` changes it; a Peer follows the Host's `holders`. A
@@ -191,7 +220,15 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
     report: (e) => o.onEvent(e),
     fail: (reason, detail) => failView(reason, detail),
   });
+  /** A Peer: the `n` of the newest state its view was shown. */
+  let shown = 0;
+  /**
+   * A Peer: a state from the Host. In a `'latest'` Match one no newer than the last shown (a late lossy frame, or
+   * the ordered copy of one already shown) is dropped, whoever it was for: the view has one picture, the newest.
+   */
   const show = (f: StateFrame): void => {
+    if (latest && f.n <= shown) return;
+    shown = f.n;
     retain(f);
     view.post(f);
   };
@@ -384,13 +421,19 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
     stepAt = at;
     raf = win.requestAnimationFrame(advance);
   };
+  /** The Host's publish count for this Match: each state frame's `n`. */
+  let published = 0;
   const publish = (f: Extract<Up, { t: 'publish' }>): void => {
     const { state, at, to } = f;
-    const frame: StateFrame = to === undefined ? { v: 1, t: 'state', state, at } : { v: 1, t: 'state', state, at, to };
+    const n = ++published;
+    const frame: StateFrame = to === undefined ? { v: 1, t: 'state', state, at, n } : { v: 1, t: 'state', state, at, to, n };
     retain(frame);
     if (pausedBy) return; // the views get it on resume
     if (to === undefined || to === o.self.deviceId) view.post(frame);
-    if (to !== o.self.deviceId) o.send(frame, to);
+    if (to === o.self.deviceId) return;
+    if (!latest) return o.send(frame, to);
+    o.send(frame, to, 'latest');
+    owed.add(to);
   };
   /**
    * A host game's `setHolder`, checked against the frozen roster. An accepted
@@ -411,7 +454,10 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
     o.send(frame);
     o.onEvent({ t: 'holders', holders: holderList() });
   };
-  /** Refuses a host game's request: a `reject` to it and a log line to the platform; nothing else changes. */
+  /**
+   * Refuses a host game's request: a `reject` to it (none once its link is past
+   * `close`, as after `end`) and a log line to the platform; nothing else changes.
+   */
   const reject = (of: RejectOf, reason: string): void => {
     host?.post({ v: 1, t: 'reject', of, reason });
     o.onEvent({ t: 'log', side: 'host', args: [`${of} rejected: ${reason}`] });
@@ -440,10 +486,11 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
               return setTimer(f.tag, f.delayMs);
             case 'end': {
               if (ending) return reject('end', 'the Match has already ended');
-              ending = true;
               const { result } = f;
-              // What the host game posted after `end` in the same turn is answered (rejected) before the Match closes.
-              queueMicrotask(() => close('ended', ENDED, result));
+              ending = () => close('ended', ENDED, result);
+              // The host game hears every pointer it holds end, then `close`; the rest of the Match closes once its link is gone.
+              cancelPointers(o.now());
+              host?.end(closeFrame('ended', ENDED, result), ending);
               return;
             }
             default:
@@ -471,6 +518,7 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
       freezeTimers(frame.now);
     }
     host?.post(frame);
+    sendOwed();
     o.send(frame);
     showPause(frame);
   };
@@ -507,20 +555,28 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
     host?.post({ v: 1, t: 'clock', clock });
     view.post({ v: 1, t: 'clock', clock });
   });
+  const stopTail = o.authority && latest ? env.every(KEY_MS, sendOwed) : undefined;
 
-  /** Closes this Device's part; on the Host, the Match on every Device. */
+  /**
+   * Closes this Device's part; on the Host, the Match on every Device. The
+   * events fire at once; each link gets `close` and closes on its game's `bye`.
+   */
   const close = (reason: CloseReason, detail: string, result?: MatchResult): void => {
     if (over) return;
     over = true;
     win.cancelAnimationFrame(raf);
     stopClock();
+    stopTail?.();
     for (const { stop } of armed.values()) stop();
-    const frame: CloseFrame = result === undefined ? { v: 1, t: 'close', reason, detail } : { v: 1, t: 'close', reason, detail, result };
+    const frame = closeFrame(reason, detail, result);
     // The host game hears every pointer it holds end before it closes.
     if (o.authority) cancelPointers(o.now());
     host?.close(frame);
     view.close(frame);
-    if (o.authority) o.send(frame);
+    if (o.authority) {
+      sendOwed();
+      o.send(frame);
+    }
     if (reason === 'ended') o.onEvent({ t: 'ended', result: result ?? {} });
     o.onEvent({ t: 'closed', reason, detail });
   };
@@ -558,7 +614,8 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
       }
     },
     setPaused(reason) {
-      if (!o.authority || over) return;
+      // A Match its Game ended is not paused on the way out.
+      if (!o.authority || over || ending) return;
       if (reason) pause(reason);
       else resume();
     },
@@ -571,7 +628,9 @@ export function runMatchWith(o: MatchOptions, env: Env): MatchHandle {
       view.post({ v: 1, t: 'sound', on });
     },
     stop(reason) {
-      close(reason, STOPPED[reason]);
+      // The Game ended it first: it closes as ended, with the Game's result, now instead of at the host game's `bye`.
+      if (ending) ending();
+      else close(reason, STOPPED[reason]);
     },
   };
 }
@@ -587,10 +646,14 @@ function copyReason(r: PauseReason): PauseReason {
   return r.note === undefined ? { kind: 'platform' } : { kind: 'platform', note: r.note };
 }
 
+function closeFrame(reason: CloseReason, detail: string, result: MatchResult | undefined): CloseFrame {
+  return result === undefined ? { v: 1, t: 'close', reason, detail } : { v: 1, t: 'close', reason, detail, result };
+}
+
 interface LinkEvents {
   /** `ready` came, in the platform's wire version: `init` may go. */
   open(): void;
-  /** Every later frame but `fault` and `log`. */
+  /** Every later frame but `fault` and `log`, until `close` (after the host game's `end`, until its `bye`). */
   frame(f: Up): void;
   /** The game's `fault` or `log`, as this Device's platform event. */
   report(e: MatchEvent): void;
@@ -602,17 +665,25 @@ interface LinkEvents {
  * The platform's end of one link, and its close ladder. It waits for `ready`
  * (the only frame allowed first, in this wire version) for at most
  * `READY_TIMEOUT_MS` from the moment it is opened, then passes frames through
- * until closed; Up frames after close are dropped. A link that does not open
- * or never says `ready` is `link-lost`, a wrong version `version`, an
- * unexpected or malformed frame `protocol`, and a fatal fault or more than
- * `FAULT_LIMIT` faults within `FAULT_WINDOW_MS` `fault`.
+ * until it posts `close`. A link that does not open or never says `ready` is
+ * `link-lost`, a wrong version `version`, an unexpected or malformed frame
+ * `protocol`, and a fatal fault or more than `FAULT_LIMIT` faults within
+ * `FAULT_WINDOW_MS` `fault`. `close` is the last Down frame: the link is then
+ * closing, posts nothing more and drops every Up frame but `bye` (after the
+ * host game's `end` its frames still pass), and it closes on `bye` or after
+ * `BYE_TIMEOUT_MS`, whichever comes first. Nothing here relies on frames
+ * sharing a task: ordering alone puts all the game posted before it handled
+ * `close` ahead of its `bye`.
  */
 class GameLink {
   private link: Link | undefined;
-  private phase: 'opening' | 'handshake' | 'open' | 'closed' = 'opening';
+  private phase: 'opening' | 'handshake' | 'open' | 'closing' | 'closed' = 'opening';
   /** Monotonic times of the faults still within the window. */
   private readonly faults: number[] = [];
   private readonly stopWaiting: () => void;
+  private stopBye = (): void => {};
+  /** Closing after the host game's `end`: its frames still reach `on`, and this runs once the link is closed. */
+  private gone: (() => void) | undefined;
 
   constructor(
     private readonly side: 'host' | 'view',
@@ -642,25 +713,61 @@ class GameLink {
     );
   }
 
+  /** Past its `close` (or torn down before one): nothing more is posted on it. */
   get closed(): boolean {
-    return this.phase === 'closed';
+    return this.phase === 'closing' || this.phase === 'closed';
   }
 
   post(f: Down): void {
     if (this.phase === 'open') this.link!.post(f);
   }
 
-  /** `f` reaches the game only if it got `init`; a game still loading or handshaking is torn down without one. */
+  /**
+   * Posts `f` and closes the link once the game answers it with `bye`, or after
+   * `BYE_TIMEOUT_MS`; a game still loading or handshaking never got `init`, so
+   * it gets no `close` and is torn down at once. On a link already closing after
+   * `end`, its frames stop reaching `on`.
+   */
   close(f: CloseFrame): void {
+    this.gone = undefined;
+    if (this.phase === 'open') this.closing(f);
+    else if (this.phase === 'opening' || this.phase === 'handshake') this.finish();
+  }
+
+  /**
+   * The host game's `end`: `f` goes as with `close`, but the game's frames still
+   * reach `on` until its `bye` (the runtime refuses what they ask), and `gone`
+   * runs once the link is closed.
+   */
+  end(f: CloseFrame, gone: () => void): void {
+    this.gone = gone;
+    this.closing(f);
+  }
+
+  private closing(f: CloseFrame): void {
+    this.link!.post(f);
+    this.phase = 'closing';
+    this.stopBye = this.env.after(BYE_TIMEOUT_MS, () => this.finish());
+  }
+
+  /** Closes the link for good: no Up frame arrives after it. */
+  private finish(): void {
     if (this.phase === 'closed') return;
-    if (this.phase === 'open') this.link!.post(f);
     this.phase = 'closed';
     this.stopWaiting();
+    this.stopBye();
     this.link?.close();
+    const { gone } = this;
+    this.gone = undefined;
+    gone?.();
   }
 
   private receive(f: Up): void {
     if (this.phase === 'closed') return;
+    if (this.phase === 'closing') {
+      if ((f as Up | null)?.t === 'bye') return this.finish();
+      if (!this.gone) return;
+    }
     const { side } = this;
     if (typeof f !== 'object' || f === null || typeof f.t !== 'string') return this.on.fail('protocol', `${side} link: a frame without a type`);
     if (this.phase === 'handshake') {

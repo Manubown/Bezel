@@ -38,6 +38,14 @@ export interface HostContext<S extends JsonValue, M extends JsonValue> {
    * the current tick's `now` inside `tick`, else `now()`. While the Match is
    * paused it is retained, and the views get the last one (broadcast and per
    * Device) on resume.
+   *
+   * By default every state arrives, in order. A Game whose manifest says
+   * `states: 'latest'` promises that each state is the whole picture for its
+   * recipient; in return states may travel a lane that does not retransmit,
+   * so a view may skip states, but it never sees an older one after a newer
+   * one, and the last state published always arrives. Under it, carry counters
+   * (a score, a serve number), never one-shot flags a skipped state would lose,
+   * and keep a state small: above about 1 kB it travels the ordered way.
    */
   publish(state: S, to?: DeviceId): void;
   /**
@@ -60,9 +68,9 @@ export interface HostContext<S extends JsonValue, M extends JsonValue> {
    */
   timer(tag: string, delayMs: number | null): void;
   /**
-   * Ends the Match on every Device with `result`. Views close at once: a
-   * state published together with `end` is never drawn, so a Game that wants
-   * a closing frame publishes it and calls `end` from a timer. Afterwards only
+   * Ends the Match on every Device with `result`. Views close right after:
+   * never count on a state published together with `end` being drawn, so a Game
+   * that wants a closing frame publishes it and calls `end` from a timer. Afterwards only
    * `dispose` still runs. Nothing published after it reaches a view: a
    * `publish`, a second `end`, a `setHolder` or a `timer` made in the same
    * turn is rejected with a log line on the Host, and once the Match has

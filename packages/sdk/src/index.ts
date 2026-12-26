@@ -32,6 +32,7 @@ export { inProcessLink } from './in-process';
 export { playerColour } from './palette';
 export {
   WIRE_VERSION,
+  type Bye,
   type ClockWire,
   type Down,
   type Fault,

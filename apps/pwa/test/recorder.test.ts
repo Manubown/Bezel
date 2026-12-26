@@ -1,27 +1,22 @@
-import { MemoryHub, CLOCK_CHANNEL, type RosterEntry } from '@mgc/core';
+import { MemoryHub, ScriptedPage, type SessionEvent } from '@mgc/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createRecorder, memoryStore, networkOf } from '../src/recorder';
+import type { DeviceProfile } from '../src/profile';
+import { createRecorder, memoryStore } from '../src/recorder';
 
 type Line = { t: number; w: number; k: string } & Record<string, unknown>;
 
-/** The window `observe` needs: frames fired by hand, no viewport. */
+/** The window `observe` needs: frames fired by hand. */
 function fakeWindow() {
   const frames: FrameRequestCallback[] = [];
   const nothing = () => {};
-  const doc = { hidden: false, addEventListener: nothing, removeEventListener: nothing };
   const win = {
-    document: doc,
     requestAnimationFrame: (cb: FrameRequestCallback) => frames.push(cb),
     cancelAnimationFrame: nothing,
     addEventListener: nothing,
     removeEventListener: nothing,
-    innerWidth: 420,
-    innerHeight: 860,
-    devicePixelRatio: 2,
-    visualViewport: undefined,
   };
   // A stand-in for the few members `observe` reads; nothing else of Window exists here.
-  return { win: win as unknown as Window, doc, paint: (n: number) => void frames.splice(0).forEach((cb) => Array.from({ length: n }, () => cb(0))) };
+  return { win: win as unknown as Window, paint: (n: number) => void frames.splice(0).forEach((cb) => Array.from({ length: n }, () => cb(0))) };
 }
 
 function parse(text: string): Line[] {
@@ -80,13 +75,15 @@ describe('session recorder', () => {
     expect(parse(await rec.text())).toHaveLength(1);
   });
 
-  it('counts frames and bytes per channel in both directions, logs peers, and measures a Peer’s clock samples', async () => {
+  it('counts frames and bytes per channel in both directions, and the wrapped transport’s connections, on the `tick` line', async () => {
     const hub = new MemoryHub();
     const hostT = hub.connect('h');
     const store = memoryStore();
     const { win, paint } = fakeWindow();
-    const rec = createRecorder({ now: () => 0, deviceId: 'd1', role: 'peer', code: 'ABCD', store, flushMs: 1000, win });
-    const peerT = rec.transport(hub.connect('p'));
+    // The Device profile as the recorder reads it: one viewport, never changing.
+    const profile = { now: { viewport: { width: 420, height: 800 }, inner: { width: 420, height: 860 }, dpr: 2 }, onChange: () => () => {} };
+    const rec = createRecorder({ now: () => 0, deviceId: 'd1', role: 'peer', code: 'ABCD', store, flushMs: 1000, win, page: new ScriptedPage(), profile });
+    const peerT = rec.counting(hub.connect('p'));
     const got: unknown[] = [];
     peerT.onMessage('msg', (d) => got.push(d));
     const stop = rec.observe();
@@ -94,70 +91,132 @@ describe('session recorder', () => {
     hostT.send('msg', { hello: 'world' }, 'p'); // 17 bytes as JSON
     peerT.send('info', { w: 420 }, 'h'); // 9 bytes
     peerT.send('info', { w: 421 }, 'h');
-    // A clock reply: sent at t0, answered 1 ms later at the Host after a 2 ms flight.
-    const t0 = performance.now() - 5;
-    hostT.send(CLOCK_CHANNEL, { q: 7, t0, t1: t0 + 2 + 100, t2: t0 + 3 + 100 }, 'p');
+    hostT.send('other', { unheard: true }, 'p'); // a channel nobody subscribed to through the wrapper
     await vi.advanceTimersByTimeAsync(1); // the hub delivers
     expect(got).toEqual([{ hello: 'world' }]);
     paint(30);
     await vi.advanceTimersByTimeAsync(1000); // the tick and the flush
-    hub.disconnect('h');
     stop();
-    await vi.advanceTimersByTimeAsync(1000);
 
     const lines = parse(await rec.text()).slice(1);
-    const kinds = lines.map((l) => l.k);
-    expect(kinds).toEqual(['viewport', 'clock', 'tick', 'peer-leave']);
-    expect(lines[0]).toMatchObject({ k: 'viewport', width: 420, height: 860, dpr: 2 });
-    const clock = lines[1]!;
-    expect(clock['q']).toBe(7);
-    // Fake timers freeze `performance.now`, so t3 = t0 + 5: rtt = (t3 − t0) − (t2 − t1) = 4, offset = ((t1 − t0) + (t2 − t3)) / 2 = 100.
-    expect(clock['rtt']).toBeCloseTo(4, 6);
-    expect(clock['offset']).toBeCloseTo(100, 6);
-    // `clk` is not in `rx`: only channels subscribed through the wrapper count, and here only `msg` is (the recorder's own clock listener sits on the inner transport).
+    expect(lines.map((l) => l.k)).toEqual(['viewport', 'tick']);
+    expect(lines[0]).toMatchObject({ k: 'viewport', width: 420, height: 800, inner: { width: 420, height: 860 }, dpr: 2 });
+    // `other` is not in `rx`: only channels subscribed through the wrapper count.
     // `peers`: the wrapped transport's connections (the Host's); `wake`: no `awake` given.
-    expect(lines[2]).toMatchObject({ k: 'tick', fps: 30, hidden: false, wake: false, peers: 1, tx: { info: { n: 2, b: 18 } }, rx: { msg: { n: 1, b: 17 } } });
-    expect(lines[3]).toMatchObject({ k: 'peer-leave', peer: 'h', peers: 0 });
+    expect(lines[1]).toMatchObject({ k: 'tick', fps: 30, hidden: false, wake: false, peers: 1, tx: { info: { n: 2, b: 18 } } });
+    expect(lines[1]!['rx']).toEqual({ msg: { n: 1, b: 17 } });
   });
 
-  it('logs a `link` line for each Device’s first entry and for each change of its link, nothing for the same value again', async () => {
-    const rec = createRecorder({ now: () => 0, deviceId: 'd0', role: 'host', code: 'ABCD', store: memoryStore() });
-    const entry = (deviceId: string, link: RosterEntry['link']): RosterEntry => ({
-      info: { deviceId, name: deviceId, width: 400, height: 800, dpr: 2, pxPerMm: 6 },
-      present: link !== 'lost',
-      link,
-      sync: { synced: true },
+  it('passes each send’s delivery on, and counts a `latest` send in `tx` under `<channel>~latest`; `rx` cannot tell the two apart', async () => {
+    const hub = new MemoryHub();
+    // The lossy lane loses what the Host sends on it and carries what the Peer sends on it.
+    const asked: unknown[] = [];
+    hub.latest((m) => {
+      asked.push(m.data);
+      return m.from === 'h' ? 'drop' : 0;
     });
-    let roster = [entry('d0', 'ok')];
-    const handlers = new Set<() => void>();
-    const stop = rec.links({
-      roster: () => roster,
-      onChange: (h) => {
+    const peerT = hub.connect('p');
+    const atPeer: unknown[] = [];
+    peerT.onMessage('state', (d) => atPeer.push(d));
+    const rec = createRecorder({ now: () => 0, deviceId: 'd0', role: 'host', code: 'ABCD', store: memoryStore(), flushMs: 1000, win: fakeWindow().win });
+    const hostT = rec.counting(hub.connect('h'));
+    const atHost: unknown[] = [];
+    hostT.onMessage('state', (d) => atHost.push(d));
+    const stop = rec.observe();
+
+    hostT.send('state', { n: 1 }, 'p', 'latest'); // 7 bytes as JSON
+    hostT.send('state', { n: 2 }, 'p', 'latest');
+    hostT.send('state', { n: 3 }, 'p');
+    hostT.send('state', { n: 4 }, 'p', 'ordered');
+    peerT.send('state', { n: 5 }, 'h', 'latest');
+    await vi.advanceTimersByTimeAsync(1); // the hub delivers
+    // Only the `latest` sends met the lossy lane: the Host's were lost there, the Peer's arrived.
+    expect(asked).toEqual([{ n: 1 }, { n: 2 }, { n: 5 }]);
+    expect(atPeer).toEqual([{ n: 3 }, { n: 4 }]);
+    expect(atHost).toEqual([{ n: 5 }]);
+    await vi.advanceTimersByTimeAsync(1000); // the tick and the flush
+    stop();
+
+    const tick = parse(await rec.text()).find((l) => l.k === 'tick')!;
+    expect(tick['tx']).toEqual({ 'state~latest': { n: 2, b: 14 }, state: { n: 2, b: 14 } });
+    expect(tick['rx']).toEqual({ state: { n: 1, b: 7 } });
+  });
+
+  it('logs the `viewport` line at the start and again when the visible size, the window’s size or the dpr changed, not for another change of the profile', async () => {
+    type Sizes = Pick<DeviceProfile, 'viewport' | 'inner' | 'dpr'>;
+    let now: Sizes = { viewport: { width: 390, height: 664 }, inner: { width: 390, height: 664 }, dpr: 3 };
+    const listeners = new Set<(next: Sizes, prev: Sizes) => void>();
+    const profile = {
+      get now() {
+        return now;
+      },
+      onChange: (fn: (next: Sizes, prev: Sizes) => void) => {
+        listeners.add(fn);
+        return () => void listeners.delete(fn);
+      },
+    };
+    const change = (next: Partial<Sizes>): void => {
+      const prev = now;
+      now = { ...prev, ...next };
+      listeners.forEach((fn) => fn(now, prev));
+    };
+    const rec = createRecorder({ now: () => 0, deviceId: 'd1', role: 'peer', code: 'ABCD', store: memoryStore(), win: fakeWindow().win, profile });
+    const stop = rec.observe();
+    change({}); // an install from this page: the sizes as they were
+    change({ viewport: { width: 390, height: 370 } }); // the keyboard opens over the window
+    change({ inner: { width: 390, height: 745 } }); // the window alone
+    change({ dpr: 2 });
+    stop();
+
+    const viewports = parse(await rec.text()).filter((l) => l.k === 'viewport');
+    expect(viewports.map(({ width, height, inner, dpr }) => ({ width, height, inner, dpr }))).toEqual([
+      { width: 390, height: 664, inner: { width: 390, height: 664 }, dpr: 3 },
+      { width: 390, height: 370, inner: { width: 390, height: 664 }, dpr: 3 },
+      { width: 390, height: 370, inner: { width: 390, height: 745 }, dpr: 3 },
+      { width: 390, height: 370, inner: { width: 390, height: 745 }, dpr: 2 },
+    ]);
+  });
+
+  it('writes one line per Session event under its kind, a path as an `ice` line with the snapshot spread in, until stopped', async () => {
+    const rec = createRecorder({ now: () => 0, wall: () => 0, deviceId: 'd1', role: 'peer', code: 'ABCD', store: memoryStore() });
+    const handlers = new Set<(e: SessionEvent) => void>();
+    const stop = rec.follow({
+      onEvent: (h) => {
         handlers.add(h);
-        return () => handlers.delete(h);
+        return () => void handlers.delete(h);
       },
     });
-    const change = (d1: RosterEntry['link']): void => {
-      roster = [entry('d0', 'ok'), entry('d1', d1)];
-      handlers.forEach((h) => h());
-    };
-    change('ok');
-    change('ok'); // a clock report: the roster changed, no link did
-    change('weak');
-    change('lost');
-    change('ok');
+    const emit = (e: SessionEvent): void => handlers.forEach((h) => h(e));
+    // What the transport's snapshot holds, as the session log has always carried it.
+    const detail = { connection: 'connected', ice: 'connected', gathering: 'complete', signaling: 'stable', sdp: 'answer', pair: { state: 'succeeded', rtt: 0.012, local: { type: 'host', net: 'hotspot' } }, dc: { state: 'open', msgSent: 40 } };
+    emit({ kind: 'peer-join', peer: 'h', peers: 1 });
+    emit({ kind: 'path', peer: 'h', host: true, at: 'settled', facts: { path: 'direct', local: 'hotspot', remote: 'private', rtt: 12, detail } });
+    emit({ kind: 'link', deviceId: 'd0', link: 'ok' });
+    emit({ kind: 'clock', q: 7, rtt: 4.0049, offset: 100.126 });
+    emit({ kind: 'link', deviceId: 'd0', link: 'lost' });
+    emit({ kind: 'path', peer: 'h', host: true, at: 'lost', facts: { path: 'relay', local: 'cgnat', remote: 'public' } });
+    emit({ kind: 'peer-leave', peer: 'h', peers: 0, afterMs: 5400 });
+    emit({ kind: 'relay', relayOnly: true, failures: 3 });
+    emit({ kind: 'renew', cause: 'silent', failures: 3 });
+    emit({ kind: 'withhold', failures: 1 });
+    emit({ kind: 'ended', why: 'cannot-renew' });
     stop();
-    change('weak');
+    emit({ kind: 'renew', cause: 'probe', failures: 0 });
 
-    const links = parse(await rec.text())
-      .slice(1)
-      .map((l) => [l.k, l['deviceId'], l['link']]);
-    expect(links).toEqual([
-      ['link', 'd0', 'ok'],
-      ['link', 'd1', 'ok'],
-      ['link', 'd1', 'weak'],
-      ['link', 'd1', 'lost'],
-      ['link', 'd1', 'ok'],
+    const at = { t: 0, w: 0 };
+    expect(parse(await rec.text()).slice(1)).toEqual([
+      { ...at, k: 'peer-join', peer: 'h', peers: 1 },
+      { ...at, k: 'ice', peer: 'h', event: 'settled', host: true, path: 'direct', local: 'hotspot', remote: 'private', rtt: 12, ...detail },
+      { ...at, k: 'link', deviceId: 'd0', link: 'ok' },
+      { ...at, k: 'clock', q: 7, rtt: 4, offset: 100.13 },
+      { ...at, k: 'link', deviceId: 'd0', link: 'lost' },
+      // Nothing known of the round trip and no snapshot: only what carries it.
+      { ...at, k: 'ice', peer: 'h', event: 'lost', host: true, path: 'relay', local: 'cgnat', remote: 'public' },
+      { ...at, k: 'peer-leave', peer: 'h', peers: 0, afterMs: 5400 },
+      { ...at, k: 'relay', relayOnly: true, failures: 3 },
+      { ...at, k: 'renew', cause: 'silent', failures: 3 },
+      { ...at, k: 'withhold', failures: 1 },
+      { ...at, k: 'ended', why: 'cannot-renew' },
     ]);
   });
 
@@ -199,28 +258,5 @@ describe('session recorder', () => {
       { n: 1, gap: 0, ageMin: 9, ageAvg: 9, ageMax: 9 },
       { n: 2, gap: 1200, ageMin: 4, ageAvg: 6.5, ageMax: 9 },
     ]);
-  });
-});
-
-describe('networkOf', () => {
-  it("tells an iPhone hotspot's own subnet, carrier NAT and public addresses from other private ones", () => {
-    expect(networkOf('172.20.10.1')).toBe('hotspot');
-    expect(networkOf('172.20.10.15')).toBe('hotspot');
-    expect(networkOf('172.20.10.16')).toBe('private'); // the hotspot is a /28
-    expect(networkOf('192.168.0.185')).toBe('private');
-    expect(networkOf('10.134.2.7')).toBe('private');
-    expect(networkOf('192.0.0.2')).toBe('private'); // an iPhone joined to an iPhone hotspot since iOS 18
-    expect(networkOf('100.64.0.1')).toBe('cgnat');
-    expect(networkOf('100.127.255.254')).toBe('cgnat');
-    expect(networkOf('100.128.0.1')).toBe('public');
-    expect(networkOf('84.17.3.9')).toBe('public');
-  });
-
-  it('names what is not an IPv4 address by its kind, and an address the browser withholds as hidden', () => {
-    expect(networkOf('')).toBe('hidden');
-    expect(networkOf('3f2a8c1e-0b7d-4c55-9d0e-1f2a3b4c5d6e.local')).toBe('mdns');
-    expect(networkOf('fe80::1c2d:3e4f:5a6b:7c8d')).toBe('link-local');
-    expect(networkOf('2a01:598:b1a2::17')).toBe('v6');
-    expect(networkOf('169.254.12.3')).toBe('link-local');
   });
 });

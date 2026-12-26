@@ -87,17 +87,17 @@ describe('Liveness over MemoryHub', () => {
     const hubSaw: string[] = [];
     ht.onPeerLeave((id) => hubSaw.push(`leave ${id}`));
     ht.onPeerJoin((id) => hubSaw.push(`join ${id}`));
-    const reset = vi.spyOn(p1t, 'reset');
+    const renew = vi.spyOn(p1t, 'renew');
 
     hub.sever('h', 'p1');
     vi.advanceTimersByTime(LOST_MS - 1500);
     expect(lost).toEqual([]);
-    expect(reset).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1500 + CHECK);
 
     expect(lost).toEqual(['d1']);
     expect(seen.slice(0, 2)).toEqual(['ready', 'reconnecting']);
-    expect(reset).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledTimes(1);
     expect(hubSaw).toEqual(['leave p1', 'join p1']);
   });
 
@@ -107,7 +107,7 @@ describe('Liveness over MemoryHub', () => {
     const events: string[] = [];
     host.onDeviceLost((d) => events.push(`lost ${d}`));
     host.onDeviceBack((d) => events.push(`back ${d}`));
-    const reset = vi.spyOn(p1t, 'reset');
+    const renew = vi.spyOn(p1t, 'renew');
 
     hub.sever('h', 'p1');
     vi.advanceTimersByTime(LOST_MS + CHECK + 1000);
@@ -133,7 +133,7 @@ describe('Liveness over MemoryHub', () => {
     vi.advanceTimersByTime(LOST_MS * 3);
     expect(events).toEqual(['lost d1', 'back d1']);
     expect(p1.status).toBe('ready');
-    expect(reset).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledTimes(1);
   });
 
   it('a Peer greeted by a Host whose clock never answers gives up after SYNC_TIMEOUT_MS: reset, reconnecting', () => {
@@ -141,16 +141,16 @@ describe('Liveness over MemoryHub', () => {
     const host = hostSession(hub.connect('h'), info('d0'));
     hub.sever('h', 'p1', CLOCK_CHANNEL);
     const p1t = hub.connect('p1');
-    const reset = vi.spyOn(p1t, 'reset');
+    const renew = vi.spyOn(p1t, 'renew');
     const p1 = joinSession(p1t, info('d1'));
     const seen = statuses(p1);
 
     vi.advanceTimersByTime(SYNC_TIMEOUT_MS - CHECK);
     expect(p1.status).toBe('syncing'); // greeted, never synced
-    expect(reset).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
     vi.advanceTimersByTime(2 * CHECK);
 
-    expect(reset).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledTimes(1);
     expect(seen).toEqual(['searching', 'syncing', 'reconnecting']);
 
     // The reset healed the clock channel too: the next attach syncs.
@@ -164,7 +164,7 @@ describe('Liveness over MemoryHub', () => {
     const host = hostSession(hub.connect('h'), info('d0'));
     hub.sever('h', 'p1');
     const p1t = hub.connect('p1');
-    const reset = vi.spyOn(p1t, 'reset');
+    const renew = vi.spyOn(p1t, 'renew');
     const p1 = joinSession(p1t, info('d1'));
     const seen = statuses(p1);
 
@@ -174,12 +174,12 @@ describe('Liveness over MemoryHub', () => {
 
     expect(seen).toEqual(['searching']);
     expect(p1.roster()).toEqual([]);
-    expect(reset).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
   });
 
   it('a Host whose Peer stays silent marks it lost without resetting its own transport', () => {
     const { ht, host, p1t, p2 } = table();
-    const hostReset = vi.spyOn(ht, 'reset');
+    const hostRenew = vi.spyOn(ht, 'renew');
     const lost: DeviceId[] = [];
     host.onDeviceLost((d) => lost.push(d));
     vi.spyOn(p1t, 'send').mockImplementation(() => {}); // mute: its connection stays up
@@ -191,6 +191,6 @@ describe('Liveness over MemoryHub', () => {
 
     vi.advanceTimersByTime(LOST_MS * 4);
     expect(lost).toEqual(['d1']);
-    expect(hostReset).not.toHaveBeenCalled();
+    expect(hostRenew).not.toHaveBeenCalled();
   });
 });

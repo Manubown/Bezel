@@ -6,9 +6,12 @@ import type { Down, LinkFactory, Up } from './wire';
 /**
  * The in-process link adapter (M2 production, tests): the game runs in this
  * realm, but every frame is `structuredClone`d in both directions and delivered
- * asynchronously, in order, as `postMessage` would. A view's DOM goes into the
- * `root` the platform passes (its mount); animation frames and the device
- * pixel ratio come from that root's window.
+ * asynchronously, in order, as `postMessage` would. What is posted in one turn
+ * is delivered in one microtask batch, which the `Link` contract permits and
+ * neither end may rely on. `close()` is abrupt: frames not yet delivered are
+ * dropped and the game side is discarded. A view's DOM goes into the `root` the
+ * platform passes (its mount); animation frames and the device pixel ratio come
+ * from that root's window.
  */
 export function inProcessLink(load: () => Promise<{ default: Game }>): LinkFactory {
   return linkInProcess(load, REAL_ENV);
@@ -25,7 +28,6 @@ export function linkInProcess(load: () => Promise<{ default: Game }>, env: Env):
       post: (f) => down.post(f),
       onFrame: (h) => up.listen(h),
       close: () => {
-        down.flush();
         down.close();
         up.close();
         teardown();
@@ -53,14 +55,7 @@ class Mailbox<F> {
     return () => this.listeners.delete(h);
   }
 
-  /** Delivers everything already posted, now. */
-  flush(): void {
-    while (!this.closed && this.listeners.size > 0 && this.queue.length > 0) {
-      const f = this.queue.shift()!;
-      for (const h of this.listeners) h(f);
-    }
-  }
-
+  /** Drops what is not yet delivered and delivers nothing more, from the moment it returns. */
   close(): void {
     this.closed = true;
     this.queue.length = 0;
@@ -72,7 +67,15 @@ class Mailbox<F> {
     this.scheduled = true;
     queueMicrotask(() => {
       this.scheduled = false;
-      this.flush();
+      this.deliver();
     });
+  }
+
+  /** Delivers in order until the queue is empty; a listener that closes the mailbox stops it there (`close` clears the listeners). */
+  private deliver(): void {
+    while (!this.closed && this.listeners.size > 0 && this.queue.length > 0) {
+      const f = this.queue.shift()!;
+      for (const h of this.listeners) h(f);
+    }
   }
 }

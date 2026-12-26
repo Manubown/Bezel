@@ -7,7 +7,8 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./test": "./src/testing.ts"
+    "./test": "./src/testing.ts",
+    "./platform": "./src/match-run.ts"
   },
   "dependencies": {
     "@mgc/layout": "workspace:*"

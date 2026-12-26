@@ -93,6 +93,31 @@ describe('RelayEscalation in all mode', () => {
     expect(policy.failures).toBe(1);
   });
 
+  it('neither counts an unjudged reset nor lets it clear the streak', () => {
+    const policy = new RelayEscalation(3);
+    let t = attempt(policy, 0, 1000);
+    t = attempt(policy, t, 1000);
+    policy.joined('host', t);
+    expect(policy.reset(t + 1000, false)).toBe('all');
+    expect(policy.failures).toBe(2);
+    expect(policy.deadline).toBeNull();
+    attempt(policy, t + 1000, 1000);
+    expect(policy.mode).toBe('relay');
+    expect(policy.failures).toBe(3);
+  });
+
+  it('does not restart the streak on an unjudged reset after a long-lived connection, nor carry that connection into the next reset', () => {
+    const policy = new RelayEscalation(2);
+    const t = attempt(policy, 0, 1000);
+    policy.joined('a', t);
+    policy.left('a', t + 60_000);
+    policy.joined('host', t + 60_010);
+    expect(policy.reset(t + 120_000, false)).toBe('all');
+    expect(policy.failures).toBe(1);
+    attempt(policy, t + 120_000, 1000);
+    expect(policy.mode).toBe('relay');
+  });
+
   it.each([0, -1, Number.POSITIVE_INFINITY, Number.NaN])('never escalates with after = %s', (after) => {
     const policy = new RelayEscalation(after);
     let t = 0;
@@ -144,6 +169,17 @@ describe('RelayEscalation in relay mode', () => {
     expect(policy.deadline).toBe(5000 + RELAY_PROBE_MS);
     expect(policy.expire(5000 + RELAY_PROBE_MS - 1)).toBe(false);
     expect(policy.expire(5000 + RELAY_PROBE_MS)).toBe(true);
+  });
+
+  it('restarts the probe deadline on an unjudged reset as on a judged one', () => {
+    const policy = escalated();
+    policy.joined('host', 2000);
+    expect(policy.reset(3000, false)).toBe('relay');
+    expect(policy.failures).toBe(1);
+    expect(policy.deadline).toBe(3000 + RELAY_PROBE_MS);
+    expect(policy.expire(3000 + RELAY_PROBE_MS - 1)).toBe(false);
+    expect(policy.expire(3000 + RELAY_PROBE_MS)).toBe(true);
+    expect(policy.mode).toBe('all');
   });
 
   it('holds no deadline while a connection is up, however long', () => {

@@ -48,6 +48,7 @@ export interface Manifest {
   bots?: boolean;
   seats?: 'ends' | 'tiles' | 'controllers';
   tickHz?: number;
+  states?: 'latest';
   host: string;
   view: string;
 }
@@ -65,6 +66,7 @@ export interface Range { min: number; max: number; }
 | `bots` | default `false`; `true`: the Host may make a Player slot a bot and the host game plays every `Player.bot` |
 | `seats` | default `'ends'`: the lobby seats at most two Players, at the first and the last Tile, a bot in either slot when `bots` allows. `'controllers'`: one Player per Controller phone, seated at it, no bots ([concepts](concepts.md#seats-and-bots)) |
 | `tickHz` | default 60; `0` = event-driven host, no `tick` |
+| `states` | absent: every state reaches every view once, in order. `'latest'`: the Game promises that each state it publishes is the whole picture for its recipient (no deltas); views may then skip states, never see an older one after a newer one, and always get the last one published ([concepts](concepts.md#the-state-stream)). Pong and Air Hockey say it |
 | `host`, `view` | bundle entry paths for M3; may be the same file. Unused while Games run in-process |
 
 ### `HostContext<S, M>`
@@ -86,11 +88,11 @@ export interface HostContext<S extends JsonValue, M extends JsonValue> {
 |---|---|
 | `match` | the frozen Match, identical on every Device |
 | `now()` | shared clock, ms |
-| `publish(state, to?)` | sends `state` to every view, or to Device `to` alone. One call = one wire frame, never coalesced. `TypeError` if not plain JSON. Stamped with the step's `now` inside `tick`, else `now()`. While paused it is kept, and views get the last ones on resume. After `end` in the same turn: refused (`publish rejected: the Match has ended`) |
+| `publish(state, to?)` | sends `state` to every view, or to Device `to` alone. One call = one wire frame, never coalesced. The state is copied at the call: what you change afterwards is not sent. `TypeError` if not plain JSON. Stamped with the step's `now` inside `tick`, else `now()`. While paused it is kept, and views get the last ones on resume. By default every state arrives, in order; under manifest `states: 'latest'` a view may skip states, but never sees an older one after a newer one, and the last state published always arrives: carry counters (a score, a serve number), never one-shot flags a skipped state would lose, and keep a state small (above about 1 kB it travels the ordered way). After `end`: refused with a log line on the Host (`publish rejected: the Match has ended`) |
 | `setHolder(controller, playerId)` | hands a Controller to a Player (`null`: nobody). `onHolder` follows on host and views; input and messages from that Controller carry the new Holder from then on. A non-Controller or unknown Player is refused with a log line |
 | `holderOf(controller)` | the Holder as of the last accepted `setHolder`, at once; `null` for nobody or a Tile |
 | `timer(tag, delayMs)` | calls `onTimer(tag, now)` after `delayMs`; the same tag replaces, `null` cancels; paused time does not count. A delay that is not a finite number ≥ 0 is refused |
-| `end(result)` | ends the Match on every Device with `result`; afterwards only `dispose` runs. `TypeError` if not plain JSON |
+| `end(result)` | ends the Match on every Device with `result`. Views close right after: never count on a state published together with `end` being drawn; for a closing frame, publish it and call `end` from a timer. Afterwards only `dispose` runs: a `publish`, a second `end`, a `setHolder` or a `timer` in the same turn is refused with a log line on the Host, and once the Match has closed they are dropped. `TypeError` if not plain JSON |
 | `log(...args)` | to the Host's console and HUD game log (shown in Maker mode, `?maker`): JSON values as they are, an `Error` as its stack, anything else as text. Never throws |
 
 ### `HostHandlers<M>`
@@ -147,7 +149,7 @@ export interface ViewContext<S extends JsonValue, M extends JsonValue> {
 | `deviceId`, `role` | this Device and its role |
 | `tile`, `surface` | Tiles only: this Device's rectangle in world mm and its world ↔ px mapping (`surface.worldToPx` places DOM elements over world points) |
 | `screenMm` | this Device's own screen, mm; a Controller's input and `draw` use it (origin top-left) |
-| `pxPerMm` | CSS px per mm on this Device, for DOM sized in mm (CSS `mm` units are not physical on phones): the user-agent guess times the page's zoom (`apps/pwa/src/device.ts:73-83`, `141`) |
+| `pxPerMm` | CSS px per mm on this Device, for DOM sized in mm (CSS `mm` units are not physical on phones): the guess for its kind of phone, read off the user agent, times the page's zoom (`apps/pwa/src/profile.ts:187-192`, `233`) |
 | `dpr` | the device pixel ratio, read live |
 | `root` | an SDK-owned element (`position:absolute; inset:0`) the view may fill; `mount` gets the same element |
 | `sound` | whether this Device plays sound: its person's setting on it (the Host's sheet, a Peer's strip), on by default. Read live: it can change during a Match. While `false` play no tone and no vibration ([Concepts: sound](concepts.md#sound)) |
@@ -240,6 +242,7 @@ export interface MatchInfo {
   devices: readonly Device[];
   tiles: readonly Tile[];
   bounds: Rect;
+  states?: 'latest';
 }
 export interface MatchResult {
   scores?: Record<PlayerId, number>;
@@ -266,11 +269,11 @@ export type CloseReason = 'ended' | 'aborted' | 'version' | 'protocol' | 'fault'
 | `Tile` | a Device's rectangle in world mm; `rot` radians, clockwise about `(x, y)`, the screen's top-left corner |
 | `Player` | a participant. `deviceId`: the Device that seats them (never on a bot). `bot`: the host game plays them; only with manifest `bots` |
 | `Device` | one phone in the Match; `tile` present iff `role === 'tile'`; `screenMm` its own screen |
-| `MatchInfo` | frozen at Start, identical everywhere. `seed`: for the Game's randomness. `tiles`: Layout (Tile) order. `bounds`: box around every Tile |
+| `MatchInfo` | frozen at Start, identical everywhere. `seed`: for the Game's randomness. `tiles`: Layout (Tile) order. `bounds`: box around every Tile. `states`: the Game's `Manifest.states`, frozen with the Match |
 | `MatchResult` | what `end` reports; the result card names `ranking[0]` the winner, else sorts by `scores` ("Draw" on equal top scores, "Game over" with neither), and reads two sides that both scored in one line ("Ana wins 7–5", "Draw, 3–3"): omit `ranking` for a draw |
 | `Sender` | who sent an input or message, stamped by the Host; `playerId` is a Controller's Holder when it has one |
 | `Input` | one pointer sample. `t`: shared time at capture, not monotone across Devices. `world`: world mm on a Tile, the Controller's screen mm (origin top-left) on a Controller |
-| `PauseReason` | why the Match paused; `apps/pwa` pauses with `device-lost` |
+| `PauseReason` | why the Match paused; the platform pauses with `device-lost` for a Match Device that is lost or asleep |
 | `CloseReason` | why a Match or view closed: the host ended it, the Host aborted it, a wire version mismatch, a protocol error, the fault ladder, or a lost link |
 
 ### `playerColour`
@@ -310,7 +313,7 @@ export class Surface {
 
 ## Platform-facing
 
-`apps/pwa` runs a Match with these (`apps/pwa/src/main.ts:194-242`). A Game does not import them; they are listed so the seam is complete.
+The platform runs a Match with these: the SDK's Match run (`openMatchRun`, exported as `@mgc/sdk/platform`) calls `runMatch` on every Device (`packages/sdk/src/match-run.ts:239-268`), and `apps/pwa` opens that run on its Session (`apps/pwa/src/play.ts:126-153`; [`docs/sdk-design.md`](../sdk-design.md) §6). A Game does not import them; they are listed so the seam is complete.
 
 ### `runMatch`
 
@@ -322,7 +325,7 @@ export interface MatchOptions {
   match: MatchInfo;
   self: { deviceId: DeviceId; pxPerMm: number; mount: HTMLElement };
   now(): number;
-  send(frame: NetFrame, to?: DeviceId): void;
+  send(frame: NetFrame, to?: DeviceId, delivery?: 'ordered' | 'latest'): void;
   onEvent(e: MatchEvent): void;
   authority?: boolean;
   sound?: boolean;
@@ -344,7 +347,7 @@ Runs one Device's part of a Match: its view, plus the host side with `authority`
 | `match` | the frozen Match from the lobby |
 | `self` | this Device, its px per mm, and the positioned element the view fills (its window drives animation frames and the dpr) |
 | `now()` | the shared clock (`session.clock.now`) |
-| `send(frame, to?)` | forwards a frame over the Transport. Host: `to` omitted = every other Device. Peer: always for the Host |
+| `send(frame, to?, delivery?)` | forwards a frame over the Transport. Host: `to` omitted = every other Device. Peer: always for the Host. `delivery` is the Transport's: `'latest'` only for a state of a `'latest'` Match, which may then be lost or overtaken; omitted, the frame goes ordered |
 | `onEvent(e)` | every `MatchEvent` on this Device |
 | `authority` | `true` on the Host: also runs the host side |
 | `sound` | this Device's sound setting as the Match starts, what its view reads as `ctx.sound`; default `true` |
@@ -399,7 +402,7 @@ export type RawInput = Omit<Input, 'deviceId' | 'role' | 'playerId'>;
 export function inProcessLink(load: () => Promise<{ default: Game }>): LinkFactory;
 ```
 
-The link adapter used in M2 and in tests: the Game runs in this page, but every frame is `structuredClone`d both ways and delivered asynchronously in order, as `postMessage` would. The iframe adapter is M3 and not implemented.
+The link adapter used in M2 and in tests: the Game runs in this page, but every frame is `structuredClone`d both ways and delivered asynchronously in order, as `postMessage` would. What is posted in one turn is delivered in one microtask batch, which the `Link` contract permits and neither end relies on; `close()` drops what is not yet delivered. The iframe adapter is M3 and not implemented; `taskLink` ([testing](#testing-mgcsdktest)) delivers a task per frame, as an iframe would.
 
 ### Wire protocol
 
@@ -421,17 +424,18 @@ export type RejectOf = 'publish' | 'set-holder' | 'timer' | 'end';
 | Export | Semantics |
 |---|---|
 | `WIRE_VERSION` | the protocol version a game side announces in `ready`; a mismatch closes with `version` |
-| `Link` | the platform's end of one link: post Down frames, hear Up frames, close |
+| `Link` | the platform's end of one link: post Down frames, hear Up frames, close. The whole contract, written on the type: an ordered, cloning, asynchronous channel to one game side. A frame arrives as a structured clone, never before `post` returns; per direction in post order, each at most once; nothing else about timing holds (frames may share a task or take one each); `close()` is abrupt and idempotent: no Up frame after it returns, undelivered Down frames may be lost, the game side discarded |
 | `LinkFactory` | opens a link for one side; a view link gets the `root` to draw in |
 | `ClockWire` | `epochOffset = shared.now() − Date.now()` at send; `sentAt` the shared time at send |
-| `Shared` | Down frames both sides get: `holders`, `clock`, `pause`, `resume`, `close` |
-| `HostDown` | platform → host game: `Shared`, `init`, `tick`, `input`, `msg`, `timer`, `reject` |
-| `ViewDown` | platform → view: `Shared`, `init` (with this Device's `sound`), `state`, `sound` (the setting changed) |
-| `HostUp` | host game → platform: `fault`, `log`, `ready`, `handlers`, `publish`, `set-holder`, `timer`, `end` |
-| `ViewUp` | view → platform: `fault`, `log`, `ready`, `input`, `send`, `hello` (sent by a Peer's runtime, not a game) |
+| `Shared` | Down frames both sides get: `holders`, `clock`, `pause`, `resume`, `close` (the last Down frame on a link) |
+| `HostDown` | platform → host game: `Shared`, `init`, `tick`, `input`, `msg`, `timer`, `reject` (never after `close`) |
+| `ViewDown` | platform → view: `Shared`, `init` (with this Device's `sound`), `state` (with `n`, the Host's publish count), `sound` (the setting changed) |
+| `HostUp` | host game → platform: `fault`, `log`, `bye`, `ready`, `handlers`, `publish`, `set-holder`, `timer`, `end` |
+| `ViewUp` | view → platform: `fault`, `log`, `bye`, `ready`, `input`, `send`, `hello` (sent by a Peer's runtime, not a game) |
 | `Down`, `Up` | `HostDown \| ViewDown`, `HostUp \| ViewUp` |
 | `Fault` | a handler threw; `fatal` when that side cannot go on |
 | `Log` | `ctx.log` arguments |
+| `Bye` | a game side's last Up frame, its answer to `close`; the platform closes the link on it, or `BYE_TIMEOUT_MS` (1 s) after the `close`. Never crosses the net |
 | `RejectOf` | which host request a `reject` refuses |
 | `NetDown`, `NetUp`, `NetFrame` | the frames that cross between Devices: `state`, `holders`, `pause`, `resume` (with `pausedMs`), `close` from the Host; `input`, `send`, `hello` to it |
 
@@ -458,6 +462,8 @@ export interface TestMatch<S extends JsonValue = JsonValue> {
   setPaused(reason: PauseReason | null): Promise<void>;
   reload(deviceId: DeviceId): Promise<void>;
   setSound(deviceId: DeviceId, on: boolean): Promise<void>;
+  stall(deviceId: DeviceId, ms: number): void;
+  drop(deviceId: DeviceId, from: number, to?: number): void;
   state(deviceId: DeviceId): S | undefined;
   latest(deviceId: DeviceId): { state: S; t: number } | undefined;
   result(): MatchResult | undefined;
@@ -466,7 +472,7 @@ export interface TestMatch<S extends JsonValue = JsonValue> {
 }
 ```
 
-A whole Match in one process: `runMatch` on every Device over the in-process link, a headless screen per Device, JSON delivery between Devices, a fake shared clock from 0. `host` defaults to the first Device, `pxPerMm` to 6, `sound` (every Device's setting as the Match starts) to `true`.
+A whole Match in one process: every Device runs its part as the app does, through the Match run (`openMatchRun`), on an in-memory Session, over the in-process link, with a headless screen per Device, JSON delivery between Devices, a fake shared clock from 0. `host` defaults to the first Device, `pxPerMm` to 6, `sound` (every Device's setting as the Match starts) to `true`. The Match runs with the Game's `Manifest.states`, whatever `match.states` says, as the lobby freezes it.
 
 | Member | Semantics |
 |---|---|
@@ -478,10 +484,24 @@ A whole Match in one process: `runMatch` on every Device over the in-process lin
 | `setPaused(reason)` | the Host platform's pause (`null` resumes); time does not move |
 | `reload(deviceId)` | a Peer's page reloads mid-Match: its `runMatch` stops and a new one starts on a fresh screen, its view starting from the Host's answer to its `hello`; the Host does not pause. `drawn`, `state`, `latest`, `events` then read the new page. Throws for the Host |
 | `setSound(deviceId, on)` | that Device's person switches its sound: its view reads `on` as `ctx.sound`, and so does the view a `reload` starts there; time does not move |
+| `stall(deviceId, ms)` | nothing crosses that Device's link for `ms` of test time: ordered frames to and from it land afterwards, in order, at once; `'latest'` states sent to it meanwhile are lost |
+| `drop(deviceId, from, to = from)` | the `from`-th to `to`-th `'latest'` states sent to that Device from now on are lost. Throws for a Game that did not say `states: 'latest'` |
 | `state(deviceId)` | the latest state that view applied |
 | `latest(deviceId)` | the same with its host time |
 | `result()` | the result once the host game ended the Match |
 | `events(deviceId)` | the `MatchEvent`s on that Device, in order |
 | `stop()` | aborts the Match if it still runs |
+
+```ts
+export type LinkAdapter = (load: Parameters<typeof inProcessLink>[0]) => LinkFactory;   // load: () => Promise<{ default: Game }>
+export function taskLink(load: Parameters<typeof inProcessLink>[0], defer: (run: () => void) => void = (run) => setTimeout(run, 0)): LinkFactory;
+export async function checkLink(adapter: LinkAdapter, settle: () => Promise<void> = () => new Promise((resolve) => setTimeout(resolve, 10))): Promise<void>;
+```
+
+| Export | Semantics |
+|---|---|
+| `taskLink(load, defer?)` | a second link adapter: the game side runs in this page, each frame is `structuredClone`d and delivered in a task of its own (`defer`, a zero-delay timer by default), in post order, never batched, and `close()` is abrupt: how an iframe's `postMessage` delivers. Run a suite on it to catch code that relies on frames sharing a task |
+| `checkLink(adapter, settle?)` | checks a link adapter against the `Link` contract with a probe Game: asynchronous, cloned, ordered, an abrupt close, an idempotent close. Resolves when every law holds; rejects with an `Error` naming the first broken one (`Link contract: asynchronous: …`). It uses no test framework, so an adapter can be checked in a real browser; `settle` drives time between steps (fake timers), by default waiting on real ones |
+| `LinkAdapter` | what `checkLink` takes: from a game module's load to the factory `runMatch` opens links through (`inProcessLink`, or `(load) => taskLink(load)`) |
 
 How to use it: [Testing](testing.md).

@@ -11,18 +11,18 @@ export interface Kept {
   sources: string[];
 }
 
-/** Read off the code: `device.ts`, `maker.ts`, `sound.ts`, `installer.ts`, `lastgame.ts`, `main.ts`, `lobby.ts`, `recorder.ts`. */
+/** Read off the code: `identity.ts`, `maker.ts`, `sound.ts`, `installer.ts`, `lastgame.ts`, `main.ts`, `lobby.ts`, `recorder.ts`. */
 export const KEPT: Kept[] = [
   {
     what: 'A Device id',
     detail:
       'A random code made on your phone the first time it opens the app (one more for each tab that has the app open at the same time), so that a phone that drops out of a table is known again when it comes back. It stays until you delete it.',
-    sources: ['device.ts'],
+    sources: ['identity.ts'],
   },
   {
     what: 'A Player id',
     detail: 'Another random code, one for each Device id, so that you keep your place in a game when the page reloads. It stays until you delete it.',
-    sources: ['device.ts'],
+    sources: ['identity.ts'],
   },
   {
     what: 'Maker mode, on or off',

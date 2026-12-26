@@ -55,7 +55,7 @@ Tried on phones so far: an iPhone 12, an iPhone 14 and an iPhone 15 Pro Max in S
 
 - **iPhone Personal Hotspot.** When the first phone is an iPhone sharing its hotspot and another iPhone joins it, the direct connection often dies within a second, again and again: by WebKit's source, Safari on the hotspot phone offers only its mobile-data address ([why](docs/research/README.md)). A build with a Relay gets the phone in through it after about 20 s, and over the Relay the game's updates can arrive up to a second late. Use the same Wi-Fi on every phone, or mobile data on every phone. An Android phone's hotspot is reported to work by one outside source; the makers have not run it.
 - **No offline play.** The phones need the internet to find each other, and the app is not kept on the phone for offline use.
-- **Screen sizes are estimated.** A browser does not tell a page how many millimetres its screen measures, so the app assumes one pixel density per kind of phone ([`device.ts`](apps/pwa/src/device.ts)). Between phones of different sizes the picture may not line up exactly across the gap.
+- **Screen sizes are estimated.** A browser does not tell a page how many millimetres its screen measures, so the app assumes one pixel density per kind of phone ([`profile.ts`](apps/pwa/src/profile.ts)). Between phones of different sizes the picture may not line up exactly across the gap.
 - **Early project.** Things break. [Tell us](https://github.com/Manubown/Bezel/issues/new/choose) which phones you used.
 
 ## What you can play

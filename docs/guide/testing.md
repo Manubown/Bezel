@@ -1,6 +1,6 @@
 # Testing without phones
 
-`createTestMatch` from `@mgc/sdk/test` runs a whole Match in one process: `runMatch` for every Device of a `MatchInfo` you build, over the in-process link (every frame `structuredClone`d, as an iframe will), a headless screen per Device, JSON delivery between Devices, and a fake shared clock that starts at 0. It touches no global timers, so a test is deterministic if the Game is (`packages/sdk/src/testing.ts`).
+`createTestMatch` from `@mgc/sdk/test` runs a whole Match in one process: every Device of a `MatchInfo` you build runs its part as the app does (the SDK's Match run, `openMatchRun`), on an in-memory Session, over the in-process link (every frame `structuredClone`d, as an iframe will), with a headless screen per Device, JSON delivery between Devices, and a fake shared clock that starts at 0. It touches no global timers, so a test is deterministic if the Game is (`packages/sdk/src/testing.ts`).
 
 ```sh
 pnpm vitest run games/<slug>     # once
@@ -55,7 +55,7 @@ it('counts each tap for the Player seated at that Tile and ends when one reaches
 | Option | Default | Meaning |
 |---|---|---|
 | `game` | (required) | the Game's default export |
-| `match` | (required) | the frozen `MatchInfo` every Device runs |
+| `match` | (required) | the frozen `MatchInfo` every Device runs; its `states` is ignored: the Match runs with the Game's `Manifest.states`, as the lobby freezes it |
 | `host` | `match.devices[0].deviceId` | the Device that hosts (the lobby puts the Host first) |
 | `pxPerMm` | `6` | CSS px per mm on every Device; each screen is `screenMm × pxPerMm` px at dpr 1 |
 | `sound` | `true` | every Device's sound setting as the Match starts: what each view reads as `ctx.sound` |
@@ -72,13 +72,15 @@ It resolves once every Device's part has started, and throws `createTestMatch: h
 | `await setPaused(reason \| null)` | the Host platform's pause (`{ kind: 'device-lost', deviceId }` or `{ kind: 'platform', note? }`) or resume (`null`); the clock does not move. The host's and every view's `onResume(now, pausedMs)` get the paused time |
 | `await reload(deviceId)` | that Peer's page reloads mid-Match: its `runMatch` stops (its view gets `onEnd({ reason: 'link-lost' })`) and a new one starts on a fresh screen with nothing kept; the new view gets the current picture (Holders, its kept states, the pause while paused) from the Host's answer to its `hello`, then everything that set off lands. The Host does not pause. `drawn`, `state`, `latest` and `events` then read the new page. Throws for the Host |
 | `await setSound(deviceId, on)` | that Device's person switches its sound on or off: its running view reads `on` as `ctx.sound` at once, and so does the view a `reload` starts there; the clock does not move |
+| `stall(deviceId, ms)` | nothing crosses that Device's link for the next `ms` of test time: ordered frames to and from it land once the stall ends, in order, at once; `'latest'` states sent to it meanwhile are lost ([losing and delaying states](#losing-and-delaying-states)) |
+| `drop(deviceId, from, to = from)` | the `from`-th to `to`-th `'latest'` states sent to that Device from now on, counting from 1, are lost. Throws for a Game that did not say `states: 'latest'` |
 | `state(deviceId)` | the latest state that Device's view applied, `undefined` before the first |
 | `latest(deviceId)` | the same with its host time: the view's `ctx.latest()` |
 | `result()` | the `MatchResult` once the host game called `end` |
 | `events(deviceId)` | every `MatchEvent` `runMatch` reported on that Device, in order: `started`, `paused`, `resumed`, `holders`, `ended`, `closed`, `view-closed`, `fault`, `log` |
 | `await stop()` | aborts the Match if it still runs |
 
-`state`, `latest`, `events`, `reload` and `setSound` throw for a Device that is not in the Match.
+`state`, `latest`, `events`, `reload`, `setSound`, `stall` and `drop` throw for a Device that is not in the Match.
 
 ## Scripting fingers
 
@@ -113,9 +115,32 @@ for (const id of ['d0', 'd1']) expect(t.events(id).filter((e) => e.t === 'fault'
 - Pause: `await t.setPaused({ kind: 'platform' })`, act, `await t.tick(…)`, `await t.setPaused(null)`; `games/pass/test/pass.test.ts:60-72` checks that a turn's timer froze and a tap meanwhile counted for nobody.
 - A reloaded phone: `await t.reload('d1')`, then `await t.tick(1000 / tickHz)` and read `t.drawn('d1')`: a change-only state must be drawn without another publish (`packages/sdk/test/hello.e2e.test.ts`). Reload during a pause to check what a phone that comes back sees.
 
+## Losing and delaying states
+
+On phones a state can come late, and under manifest `states: 'latest'` not at all. Two members script that on one Device's link, so the Game under test is the one that ships, not a copy that holds its publishes back:
+
+- `t.stall(deviceId, ms)`: nothing crosses that Device's link for `ms` of test time. Ordered frames land when the stall ends, in order; `'latest'` states sent to it meanwhile are lost. With a Game that sends every state ordered, a stall only delays its states.
+- `t.drop(deviceId, from, to?)`: the `from`-th to `to`-th `'latest'` states sent to that Device from now on are lost. It throws for a Game that did not say `states: 'latest'`, whose states are never lost.
+
+Neither is awaited; time moves with `t.tick`. Under `'latest'` the view never shows an older state after a newer one, and the newest still arrives: the Host sends it again, ordered, every `KEY_MS` (200 ms). From `games/pong/test/pong.test.ts:558-593` and `595-622` (Pong says `states: 'latest'`; `play`, `tracks`, `dodges` and `ballDrawn` are that file's helpers):
+
+```ts
+// Ann and Bo rally until the ball is on Ann's Tile heading east; then nothing crosses the middle Tile's link for 5 s.
+t.stall('d1', 5000);
+const { state: s, t: at } = t.latest('d1')!;
+await t.tick(300);
+expect(t.latest('d1')!.t).toBe(at);                                   // still the state from before the stall,
+expect(ballDrawn(t, 'd1').x).toBeCloseTo(s.ball.x + (s.ball.vx * 300) / 1000, 6);   // drawn where its velocity took the ball
+
+// Bo's phone loses the next ten states sent to it the lossy way; then play runs on.
+t.drop('d1', 1, 10);
+await play(t, [tracks(), dodges], 1000);
+expect(t.latest('d1')).toEqual(t.latest('d0'));                       // it holds the newest state, as the Host's own view does
+```
+
 ## Hand-building a `MatchInfo`
 
-Build it the way the lobby does (`apps/pwa/src/lobby.ts:348-376`), or the test proves something the app never runs:
+Build it the way the lobby does (`apps/pwa/src/lobby.ts:440-464`), or the test proves something the app never runs:
 
 | Field | The lobby's rule |
 |---|---|
@@ -126,6 +151,7 @@ Build it the way the lobby does (`apps/pwa/src/lobby.ts:348-376`), or the test p
 | `devices` | every Device, the Host first. A Tile: `{ deviceId, role: 'tile', name, tile, screenMm: { x: tile.w, y: tile.h } }`. A Controller: `{ deviceId, role: 'controller', name, screenMm }`, no `tile` |
 | `tiles` | the Tile Devices' `tile`s, in Tile order |
 | `bounds` | the axis-aligned box around every Tile |
+| `states` | the manifest's `states`, or absent; `createTestMatch` sets it from the Game's manifest whatever you write |
 
 A test may go beyond what the lobby produces today (Players seated nowhere, more than two Players under `seats: 'ends'`, rotated Tiles). Say so in the test's name, so a reader knows it covers a Game rule and not a lobby case.
 
@@ -201,7 +227,7 @@ it('imports nothing but the SDK', () => {
 });
 ```
 
-It needs `@types/node` (the template's `devDependencies`). Pong's version also pins `package.json`'s `dependencies` to `['@mgc/sdk']` (`games/pong/test/pong.test.ts:160-171`).
+It needs `@types/node` (the template's `devDependencies`). Pong's version also pins `package.json`'s `dependencies` to `['@mgc/sdk']` (`games/pong/test/pong.test.ts:173-179`).
 
 ## What the headless screen can and cannot do
 

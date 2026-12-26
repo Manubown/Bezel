@@ -15,10 +15,13 @@ import type {
 } from './types';
 
 /**
- * The link between a game and the platform. Each side of a Match (host game,
- * view game) gets its own link from a `LinkFactory`; every adapter clones every
- * frame in both directions, so a game that works in-process also works in an
- * iframe.
+ * An ordered, cloning, asynchronous channel to one game side. The whole contract:
+ * - a frame arrives as a structured clone, never before `post` returns;
+ * - per direction: post order, each frame at most once;
+ * - nothing else about timing holds: frames may share a task or take one each, and neither end may rely on which;
+ * - `close()` is abrupt and idempotent: no Up frame is delivered after it returns, undelivered Down frames may be
+ *   lost, the game side is discarded.
+ * An adapter never reads a frame.
  */
 export interface Link {
   post(f: Down): void;
@@ -49,7 +52,10 @@ export type Shared =
    * shared clock, from the first `pause` (`now − pause.now`, ≥ 0).
    */
   | { v: 1; t: 'resume'; now: number; clock: ClockWire; pausedMs: number }
-  /** `detail`: why, in words, for the platform's overlay; games see only `reason` and `result`. */
+  /**
+   * The last Down frame on a link; the game side answers it with `bye`. `detail`: why, in words,
+   * for the platform's overlay; games see only `reason` and `result`.
+   */
   | { v: 1; t: 'close'; reason: CloseReason; detail?: string; result?: MatchResult };
 
 export type HostDown =
@@ -63,7 +69,7 @@ export type HostDown =
   | { v: 1; t: 'msg'; msg: JsonValue; from: Sender }
   /** A timer the host game set elapsed; `now` is the shared time it was due. */
   | { v: 1; t: 'timer'; tag: string; now: number }
-  /** The host runtime refused a request; nothing changed. It also reports a `log` line to the platform. */
+  /** The host runtime refused a request; nothing changed. It also reports a `log` line to the platform, which is all a refusal after `end` gets: nothing follows `close`. */
   | { v: 1; t: 'reject'; of: RejectOf; reason: string };
 
 /** What a `reject` refuses: the host Up frame it answers. */
@@ -73,8 +79,12 @@ export type ViewDown =
   | Shared
   /** `sound`: this Device's sound setting as the view starts (`ViewContext.sound`). */
   | { v: 1; t: 'init'; side: 'view'; match: MatchInfo; self: Omit<Device, 'name'> & { pxPerMm: number }; holders: HolderEntry[]; clock: ClockWire; sound: boolean }
-  /** `at` is the host time of `state`; `to` is set when the state was published to this Device alone. */
-  | { v: 1; t: 'state'; state: JsonValue; at: number; to?: DeviceId }
+  /**
+   * `at` is the host time of `state`; `to` is set when the state was published to this Device alone. `n`: the Host's
+   * publish count for this Match, strictly rising, by which a Peer runtime tells a stale state of a `'latest'` Match
+   * (`MatchInfo.states`) from a newer one; game sides ignore it.
+   */
+  | { v: 1; t: 'state'; state: JsonValue; at: number; to?: DeviceId; n: number }
   /** This Device's sound setting changed (`MatchHandle.setSound`); never between Devices. */
   | { v: 1; t: 'sound'; on: boolean };
 
@@ -88,9 +98,13 @@ export type Fault = { v: 1; t: 'fault'; where: string; message: string; stack?: 
 /** `ctx.log(...)`: each argument as JSON where it is JSON, else as text. */
 export type Log = { v: 1; t: 'log'; args: JsonValue[] };
 
+/** A game side's last Up frame: it has handled `close` (its `onEnd` and `dispose` ran). Never crosses the net. */
+export type Bye = { v: 1; t: 'bye' };
+
 export type HostUp =
   | Fault
   | Log
+  | Bye
   /** The first frame on any link; `v` is whatever the game speaks. */
   | { v: number; t: 'ready'; side: 'host'; sdk: string }
   /** Once, right after the host factory returned: without `tick` the platform runs the host event-driven. */
@@ -104,6 +118,7 @@ export type HostUp =
 export type ViewUp =
   | Fault
   | Log
+  | Bye
   | { v: number; t: 'ready'; side: 'view'; sdk: string }
   /** One per view per animation frame at most; moves coalesced to one per pointer. */
   | { v: 1; t: 'input'; inputs: RawInput[] }
@@ -131,7 +146,7 @@ export function isNetDown(f: unknown): f is NetDown {
   if (!f || typeof f !== 'object') return false;
   const r = f as Record<string, unknown>;
   if (r['v'] !== WIRE_VERSION) return false;
-  if (r['t'] === 'state') return 'state' in r && typeof r['at'] === 'number' && (r['to'] === undefined || typeof r['to'] === 'string');
+  if (r['t'] === 'state') return 'state' in r && typeof r['at'] === 'number' && (r['to'] === undefined || typeof r['to'] === 'string') && Number.isFinite(r['n']);
   if (r['t'] === 'holders') return Array.isArray(r['holders']) && r['holders'].every(isHolderEntry);
   if (r['t'] === 'pause') return Number.isFinite(r['now']) && isPauseReason(r['reason']);
   if (r['t'] === 'resume') return Number.isFinite(r['now']) && isClockWire(r['clock']) && Number.isFinite(r['pausedMs']) && (r['pausedMs'] as number) >= 0;

@@ -34,7 +34,7 @@ This is Vite (`pnpm --filter @mgc/pwa dev`) on port 5173, over HTTPS with a self
 
 1. On the phone that will be the **Host**, open the `Network` address. The browser warns about the certificate: accept it once. The Host's sheet shows a 4-letter code and a QR code.
 2. On every other phone (a **Peer**), either scan the QR code, or open the same address, open "Join a different table" at the bottom of the sheet, type the code and press Join. Opening `https://<your-LAN-ip>:5173/?room=CODE` directly does the same. Each phone accepts the certificate once.
-3. Open the Host page by its LAN address, not `localhost`: the QR code encodes the Host page's own URL with `?room=CODE` (and `&noturn` when the Host's address has it; `apps/pwa/src/hud/sheet.ts:31-33`), and the other phones cannot reach `localhost`.
+3. Open the Host page by its LAN address, not `localhost`: the QR code encodes the Host page's own URL with `?room=CODE` (and `&noturn` or `&lane` when the Host's address has them; `apps/pwa/src/hud/sheet.ts:26-29`), and the other phones cannot reach `localhost`.
 
 A Peer's top strip goes "Finding table CODE…" → "Connecting…" → "Phone 2 of 2" (the makers' words, "syncing clocks", and the clock figures beside them in [Maker mode](running-on-phones.md#connectivity-flags), `?maker`); a phone not in after 15 s gets a card that says what to check. Details, every control of the Host's sheet, and what can go wrong: [Running on phones](running-on-phones.md).
 
